@@ -1,0 +1,45 @@
+[package]
+name = "dly"
+version = "1.0.0"
+description = "Cross-platform desktop video & media downloader"
+authors = ["DLy Contributors"]
+license = "MIT"
+edition = "2021"
+
+[lib]
+name = "dly_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+dirs = "6"
+futures-util = "0.3"
+hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+scraper = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tauri = { version = "2", features = ["protocol-asset"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["process", "sync", "io-util", "macros", "rt-multi-thread", "fs", "time", "net"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+which = "7"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+tar = "0.4"
+xz2 = { version = "0.1", features = ["static"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["net"] }
