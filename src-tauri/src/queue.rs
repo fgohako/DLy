@@ -715,7 +715,7 @@ impl QueueManager {
 
                 let _g_gdl = self.binary_usage.acquire(ManagedTool::GalleryDl);
                 let pid_cb_slot = Arc::clone(&pid_slot);
-                let paths = download_gallery_dl(
+                let gdl_res = download_gallery_dl(
                     &gdl_path,
                     &job.url,
                     &output_dir,
@@ -725,12 +725,36 @@ impl QueueManager {
                     move |pid| {
                         *pid_cb_slot.lock().expect("pid lock poisoned") = Some(pid);
                     },
-                    on_progress,
+                    on_progress.clone(),
                     cancel_rx.clone(),
                 )
-                .await?;
+                .await;
                 *pid_slot.lock().expect("pid lock poisoned") = None;
-                paths
+
+                match gdl_res {
+                    Ok(paths) if !paths.is_empty() => paths,
+                    Ok(_) | Err(DlyError::UnsupportedUrl(_)) => {
+                        let outcome = download_direct(
+                            &self.http,
+                            DirectDownloadRequest {
+                                url: download_url.clone(),
+                                output_dir: output_dir.clone(),
+                                stem_hint: title.clone(),
+                                ext_hint,
+                                media_kind: kind,
+                                headers: headers.clone(),
+                                cookie_header: req_auth.cookie_header.clone(),
+                                resume,
+                                target_override: None,
+                            },
+                            cancel_rx.clone(),
+                            on_progress,
+                        )
+                        .await?;
+                        vec![outcome.output_path]
+                    }
+                    Err(err) => return Err(err),
+                }
             }
         };
 

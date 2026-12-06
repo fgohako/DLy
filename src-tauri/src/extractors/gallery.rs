@@ -10,9 +10,25 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
+
+async fn read_lossy_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<Option<String>> {
+    buf.clear();
+    let n = reader.read_until(b'\n', buf).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    Ok(Some(
+        String::from_utf8_lossy(buf)
+            .trim_end_matches(['\r', '\n'])
+            .to_string(),
+    ))
+}
 
 /// Parses `gallery-dl -j` JSON output (array of `[code, ...]` tuples).
 pub fn parse_gallery_dl_json(raw: &str, source_url: &str) -> DlyResult<InspectResult> {
@@ -96,6 +112,9 @@ pub fn parse_gallery_dl_json(raw: &str, source_url: &str) -> DlyResult<InspectRe
             collection_title = meta.and_then(|m| pick_str(m, &["title", "album", "username"]));
         }
 
+        let mut item_headers = HashMap::new();
+        item_headers.insert(String::from("Referer"), source_url.to_string());
+
         let idx = items.len() + 1;
         items.push(InspectItem {
             id: format!("gdl-{idx}"),
@@ -111,7 +130,7 @@ pub fn parse_gallery_dl_json(raw: &str, source_url: &str) -> DlyResult<InspectRe
             filesize_approx: meta.and_then(|m| m.get("filesize").and_then(|v| v.as_u64())),
             is_selected: true,
             formats: Vec::new(),
-            headers: HashMap::new(),
+            headers: item_headers,
         });
     }
 
@@ -195,6 +214,8 @@ pub async fn inspect_gallery_dl(
 
     let mut cmd = Command::new(gdl_path);
     cmd.args(args)
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -250,6 +271,8 @@ where
 
     let mut cmd = Command::new(gdl_path);
     cmd.args(args)
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -268,8 +291,9 @@ where
     let stderr_handle = tokio::spawn(async move {
         let mut collected = String::new();
         if let Some(err_stream) = stderr {
-            let mut lines = BufReader::new(err_stream).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut reader = BufReader::new(err_stream);
+            let mut buf = Vec::new();
+            while let Ok(Some(line)) = read_lossy_line(&mut reader, &mut buf).await {
                 if collected.len() < 4096 {
                     collected.push_str(&line);
                     collected.push('\n');
@@ -280,7 +304,8 @@ where
     });
 
     let mut downloaded_paths = Vec::new();
-    let mut stdout_lines = stdout.map(|s| BufReader::new(s).lines());
+    let mut stdout_reader = stdout.map(BufReader::new);
+    let mut stdout_buf = Vec::new();
 
     loop {
         if *cancel_rx.borrow() {
@@ -304,8 +329,8 @@ where
                 }
             }
             line_res = async {
-                match &mut stdout_lines {
-                    Some(lines) => lines.next_line().await,
+                match &mut stdout_reader {
+                    Some(reader) => read_lossy_line(reader, &mut stdout_buf).await,
                     None => Ok(None),
                 }
             } => {

@@ -13,9 +13,30 @@ pub struct ProgressTick {
     pub eta: Option<String>,
 }
 
+fn strip_ansi_csi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Parses a structured `yt-dlp --progress-template "dly:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s"` line.
 pub fn parse_progress_line(line: &str) -> Option<ProgressTick> {
-    let raw = line.trim().strip_prefix("dly:")?;
+    let stripped = strip_ansi_csi(line);
+    let raw = stripped.trim().strip_prefix("dly:")?;
     let mut parts = raw.splitn(3, '|');
 
     let percent_raw = parts.next()?.trim().trim_end_matches('%').trim();
@@ -389,7 +410,7 @@ pub fn classify_error_text(stderr: &str, url: &str) -> DlyError {
         "drm-protected",
         "known to use drm",
         "encrypted media",
-        "eme",
+        "encrypted media extensions",
     ];
     if DRM_KEYWORDS.iter().any(|kw| lower.contains(kw)) {
         return DlyError::DrmProtected(format!(

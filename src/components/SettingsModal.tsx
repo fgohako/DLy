@@ -75,6 +75,10 @@ export function SettingsModal({
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [busyTool, setBusyTool] = useState<string | null>(null);
   const [installingMissing, setInstallingMissing] = useState(false);
+  const [engineMessage, setEngineMessage] = useState<{
+    kind: "error" | "success" | "info";
+    text: string;
+  } | null>(null);
   const [chromiumExtensionId, setChromiumExtensionId] = useState("");
   const [installDeepLink, setInstallDeepLink] = useState(true);
   const [browserBusy, setBrowserBusy] = useState(false);
@@ -82,6 +86,7 @@ export function SettingsModal({
 
   useEffect(() => {
     setDraft(settings);
+    setEngineMessage(null);
   }, [settings, open]);
 
   useEffect(() => {
@@ -127,42 +132,54 @@ export function SettingsModal({
 
   async function handleCheckUpdates() {
     setCheckingUpdates(true);
+    setEngineMessage(null);
     try {
       await checkBinaryUpdates(true);
-      await onRefreshBinaries();
+      setEngineMessage({ kind: "info", text: "Checked upstream release manifests." });
       onNotify("info", "Checked upstream release manifests");
     } catch (err) {
       const parsed = parseBackendError(err);
-      onNotify("error", `${parsed.code}: ${parsed.message}`);
+      const msg = `${parsed.code}: ${parsed.message}`;
+      setEngineMessage({ kind: "error", text: msg });
+      onNotify("error", msg);
     } finally {
+      await onRefreshBinaries();
       setCheckingUpdates(false);
     }
   }
 
   async function handleInstallMissing() {
     setInstallingMissing(true);
+    setEngineMessage(null);
     try {
       await installMissingBinaries();
-      await onRefreshBinaries();
+      setEngineMessage({ kind: "success", text: "Missing managed tools installed." });
       onNotify("success", "Missing managed tools installed");
     } catch (err) {
       const parsed = parseBackendError(err);
-      onNotify("error", `${parsed.code}: ${parsed.message}`);
+      const msg = `${parsed.code}: ${parsed.message}`;
+      setEngineMessage({ kind: "error", text: msg });
+      onNotify("error", msg);
     } finally {
+      await onRefreshBinaries();
       setInstallingMissing(false);
     }
   }
 
   async function handleToolAction(toolId: string) {
     setBusyTool(toolId);
+    setEngineMessage(null);
     try {
       await installOrUpdateBinary(toolId, toolId === "deno");
-      await onRefreshBinaries();
+      setEngineMessage({ kind: "success", text: `${toolId} is ready.` });
       onNotify("success", `${toolId} updated`);
     } catch (err) {
       const parsed = parseBackendError(err);
-      onNotify("error", `${parsed.code}: ${parsed.message}`);
+      const msg = `${parsed.code}: ${parsed.message}`;
+      setEngineMessage({ kind: "error", text: msg });
+      onNotify("error", msg);
     } finally {
+      await onRefreshBinaries();
       setBusyTool(null);
     }
   }
@@ -375,6 +392,17 @@ export function SettingsModal({
                 </div>
               </div>
 
+              {engineMessage && (
+                <div
+                  className={
+                    engineMessage.kind === "error" ? "error-banner" : "setting-row"
+                  }
+                  role={engineMessage.kind === "error" ? "alert" : "status"}
+                >
+                  <span>{engineMessage.text}</span>
+                </div>
+              )}
+
               <div className="binary-list">
                 {binaries.map((bin) => (
                   <div key={bin.id} className="binary-row">
@@ -386,6 +414,9 @@ export function SettingsModal({
                         <span className={sourceBadgeClass(bin.source)}>
                           {sourceLabel(bin)}
                         </span>
+                        {bin.source !== "missing" && !bin.version && (
+                          <span className="tag tag-warning">Unresponsive</span>
+                        )}
                         {bin.updateAvailable && (
                           <span className="tag tag-accent">
                             Update: {bin.latestVersion || "new build"}
@@ -413,7 +444,9 @@ export function SettingsModal({
                           ? "Install"
                           : bin.updateAvailable
                             ? "Update"
-                            : "Reinstall"}
+                            : bin.source === "systemPath"
+                              ? "Install managed"
+                              : "Reinstall"}
                     </button>
                   </div>
                 ))}

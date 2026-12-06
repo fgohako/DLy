@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "DLy — Universal Media Downloader",
   "short_name": "DLy",
-  "version": "1.0.0",
+  "version": "1.10.0",
   "description": "Send videos, images, GIFs, galleries, and streams from your browser directly to DLy — even when DLy is closed.",
   "permissions": [
     "activeTab",
