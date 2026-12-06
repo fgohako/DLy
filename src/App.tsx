@@ -535,7 +535,7 @@ export function App() {
     } else {
       setUrlInput(urls.join(" "));
       setView("intake");
-      notify("info", `Detected ${urls.length} dropped links — press Quick Save to queue all.`);
+      notify("info", `Detected ${urls.length} dropped links. Press Quick Save to queue them.`);
     }
   }
 

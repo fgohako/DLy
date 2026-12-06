@@ -1,15 +1,22 @@
 # DLy
 
-Cross-platform desktop universal media downloader and lightweight browser companion for **Linux** (`.AppImage`, `.deb`) and **Windows 10/11** (`.msi`, NSIS `.exe`), built with **Tauri v2 (Rust)**, **React 19 / TypeScript**, and an event-driven **MV3 WebExtension**.
+DLy is a desktop media downloader and browser companion for Linux (`.AppImage`, `.deb`) and Windows 10/11 (`.msi`, `.exe`). It uses Tauri v2 (Rust), React 19 with TypeScript, and a Manifest V3 WebExtension.
 
-## Core Capabilities
+## How it works
 
-- **4-Tier Extraction Waterfall**: Routes links automatically across Direct HTTP (`reqwest` with `Range` resume), `yt-dlp` (+ `ffmpeg` muxing & JS runtime), `gallery-dl` (multi-image posts & albums), and static HTML fallback scraping while surfacing explicit reasons for unsupported, DRM, or CAPTCHA-gated targets.
-- **Managed Verified Runtimes**: Lightweight installer; missing binaries (`yt-dlp`, `gallery-dl`, `ffmpeg`, `deno` when `node`/`deno` isn't on `PATH`) download on demand with strict SHA256 verification and idle-only atomic swap.
-- **Pre-Download Picker & Post-Download Gallery**: Inspect multi-media pages/playlists in a selectable contact-sheet grid, track live queue progress/speed/ETA with process-tree pause/cancel, convert optionally to 2-pass `.gif`, `mp4`, audio (`mp3`/`m4a`/`opus`), or `png`/`jpg`, and browse saved media with offline cached thumbnails, search/sort/filter, and keyboard-navigable lightbox preview.
-- **Zero-Idle-RAM Browser Companion**: Chromium & Firefox MV3 extension (`extension/`) with zero idle content scripts, right-click menus, passive `.m3u8`/`.mpd` `webRequest` detection, on-demand active tab scan, and opt-in scoped cookie forwarding (owner-only `0600`/ACL temp files zero-wiped immediately after job end). When DLy GUI is closed, Quick Downloads execute via a detached `--headless-worker` and exit to 0 MB idle RAM.
+URLs pass through a four-stage extraction pipeline: direct HTTP via `reqwest` with `Range` resume support, `yt-dlp` with `ffmpeg` muxing and a JavaScript runtime, `gallery-dl` for multi-image posts and albums, and static HTML scraping as a fallback. When a site is unsupported, DRM-protected, or behind a CAPTCHA, DLy reports the specific reason.
 
-## Repository Layout
+Missing binaries (`yt-dlp`, `gallery-dl`, `ffmpeg`, and `deno` if `node` or `deno` is not on `PATH`) download on demand, verify against SHA256 checksums, and swap atomically while idle.
+
+For multi-item pages and playlists, DLy opens a thumbnail grid before downloading so you can pick individual items. Active jobs report speed and ETA with pause and cancel controls, and can convert output to two-pass `.gif`, `mp4`, `mp3`/`m4a`/`opus` audio, or `png`/`jpg` images. Finished downloads appear in an offline gallery with cached thumbnails, search, sorting, and a keyboard-navigable lightbox.
+
+The Chromium and Firefox extension (`extension/`) runs without idle content scripts. It adds right-click context menus, passive `.m3u8` and `.mpd` stream detection via `webRequest`, active-tab scanning when opened, and optional scoped cookie forwarding using owner-only temporary files wiped after each job ends. Quick Downloads triggered while the desktop window is closed run through a detached `--headless-worker` process and exit with no background memory footprint.
+
+## Downloads
+
+Installers for Linux and Windows, along with unpacked browser extension bundles, are published on [GitHub Releases](https://github.com/fgohako/DLy/releases).
+
+## Repository layout
 
 ```text
 DLy/
@@ -21,7 +28,7 @@ DLy/
 └── tests/               # Vitest unit tests (UI helpers + extension unit/manifest tests)
 ```
 
-## Development & Verification
+## Development
 
 ```bash
 npm install
@@ -40,16 +47,16 @@ cargo test --manifest-path src-tauri/Cargo.toml
 npm run tauri dev
 ```
 
-## Browser Companion Setup (Unpacked Extension)
+## Unpacked browser extension setup
 
-1. Run `npm run build:extension` to output clean MV3 packages in `extension/dist/chromium/` and `extension/dist/firefox/`.
-2. Load `extension/dist/chromium/` via `chrome://extensions` (Developer mode -> Load unpacked) or `extension/dist/firefox/manifest.json` via `about:debugging`.
-3. Open DLy **Settings -> Browser Companion** (paste the Chromium extension ID if prompted for unpacked development) and click **Install / Refresh Native Hosts**.
+1. Run `npm run build:extension` to write MV3 packages to `extension/dist/chromium/` and `extension/dist/firefox/`.
+2. Load `extension/dist/chromium/` at `chrome://extensions` (enable Developer mode and click Load unpacked), or load `extension/dist/firefox/manifest.json` at `about:debugging`.
+3. In DLy, open Settings, go to Browser Companion (paste the Chromium extension ID if prompted for an unpacked build), and click Install / Refresh Native Hosts.
 
-## Production Installers
+## Building installers
 
 ```bash
 npm run tauri build
 ```
 
-Generates platform packages under `src-tauri/target/release/bundle/` (`.AppImage` / `.deb` on Linux; `.msi` / NSIS `.exe` on Windows 10/11).
+This writes platform packages under `src-tauri/target/release/bundle/` (`.AppImage` and `.deb` on Linux; `.msi` and NSIS `.exe` on Windows 10/11).
