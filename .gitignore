@@ -1,0 +1,29 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+dist-ssr/
+extension/dist/
+*.local
+
+# Rust / Tauri build artifacts
+src-tauri/target/
+src-tauri/gen/
+**/*.rs.bk
+
+# Sidecar binaries (fetched per-OS in CI or at runtime; keep .gitkeep)
+src-tauri/binaries/*
+!src-tauri/binaries/.gitkeep
+
+# OS & desktop environment metadata
+.DS_Store
+Thumbs.db
+.directory
+
+# Editor & IDE directories
+.vscode/*
+!.vscode/extensions.json
+.idea/
+
+# Logs & test coverage
+*.log
+coverage/

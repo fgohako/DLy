@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <linearGradient id="bgGrad" x1="128" y1="80" x2="896" y2="944" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#0F172A"/>
+      <stop offset="1" stop-color="#0B1220"/>
+    </linearGradient>
+    <linearGradient id="tealGrad" x1="256" y1="220" x2="768" y2="804" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2DD4BF"/>
+      <stop offset="1" stop-color="#38BDF8"/>
+    </linearGradient>
+  </defs>
+  <rect x="48" y="48" width="928" height="928" rx="220" fill="url(#bgGrad)" stroke="#1E293B" stroke-width="18"/>
+  <!-- Broken circular aperture ring -->
+  <path d="M 332 256 A 296 296 0 1 0 692 256" stroke="url(#tealGrad)" stroke-width="58" stroke-linecap="round"/>
+  <!-- Download arrow shaft -->
+  <path d="M 512 224 L 512 604" stroke="url(#tealGrad)" stroke-width="68" stroke-linecap="round"/>
+  <!-- Download arrow head -->
+  <path d="M 358 468 L 512 624 L 666 468" stroke="url(#tealGrad)" stroke-width="68" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Base tray bar -->
+  <path d="M 360 726 L 664 726" stroke="url(#tealGrad)" stroke-width="54" stroke-linecap="round" opacity="0.9"/>
+</svg>
