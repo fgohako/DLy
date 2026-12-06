@@ -410,3 +410,20 @@ async fn streaming_download_verifies_sha256_and_fails_closed() {
 
     server.await.unwrap();
 }
+
+#[test]
+fn parses_powershell_and_bsd_sha256_manifests() {
+    use dly_lib::updater::parse_sha256_manifest;
+
+    let ps_manifest = "\r\nAlgorithm : SHA256\r\nHash      : CBA84B26E0DF5AE7F74FC66B86A95B866872A86292EBD84FA1E959927EDD93BF\r\nPath      : C:\\a\\deno\\deno-x86_64-pc-windows-msvc.zip\r\n";
+    assert_eq!(
+        parse_sha256_manifest(ps_manifest, "deno-x86_64-pc-windows-msvc.zip").as_deref(),
+        Some("cba84b26e0df5ae7f74fc66b86a95b866872a86292ebd84fa1e959927edd93bf")
+    );
+
+    let bsd_manifest = "SHA256 (yt-dlp_linux) = BABEAAD74DE6D6457EA026B3934FFF8DE57E0D65A353D93895957AF07C427046\n";
+    assert_eq!(
+        parse_sha256_manifest(bsd_manifest, "yt-dlp_linux").as_deref(),
+        Some("babeaad74de6d6457ea026b3934fff8de57e0d65a353d93895957af07c427046")
+    );
+}

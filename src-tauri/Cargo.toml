@@ -1,6 +1,6 @@
 [package]
 name = "dly"
-version = "1.0.0"
+version = "1.10.0"
 description = "Cross-platform desktop video & media downloader"
 authors = ["DLy Contributors"]
 license = "MIT"
@@ -19,7 +19,7 @@ dirs = "6"
 futures-util = "0.3"
 hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "json", "stream"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 scraper = "0.22"
 serde = { version = "1", features = ["derive"] }

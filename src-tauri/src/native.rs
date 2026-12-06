@@ -541,7 +541,7 @@ pub async fn execute_headless_download(
         .into_owned();
     let settings = db.load_settings(&default_dl)?;
     let req = native_message_to_enqueue(&msg, &settings)?;
-    let http = reqwest::Client::builder().user_agent("DLy/0.1.0").build()?;
+    let http = crate::updater::build_http_client()?;
     let usage = Arc::new(BinaryUsageTracker::new());
     let qm = QueueManager::new(
         Arc::clone(&db),

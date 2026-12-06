@@ -122,9 +122,12 @@ export function App() {
   const notify = useCallback((kind: ToastMessage["kind"], text: string) => {
     const id = Date.now() + Math.floor(Math.random() * 1000);
     setToasts((prev) => [...prev.slice(-3), { id, kind, text }]);
-    window.setTimeout(() => {
-      setToasts((prev) => prev.filter((item) => item.id !== id));
-    }, 4400);
+    window.setTimeout(
+      () => {
+        setToasts((prev) => prev.filter((item) => item.id !== id));
+      },
+      kind === "error" ? 10000 : 4400,
+    );
   }, []);
 
   useEffect(() => {
@@ -200,7 +203,7 @@ export function App() {
         setSelectedIds(
           new Set(preselected.length > 0 ? preselected : res.items.map((i) => i.id)),
         );
-        setSelectedFormatId(res.formats[0]?.formatId ?? "");
+        setSelectedFormatId("");
         setConvertTo("native");
         setGalleryFolder(
           res.isCollection || res.items.length > 1 ? res.title || res.site : "",
@@ -357,13 +360,28 @@ export function App() {
         ? galleryFolder.trim() || inspectResult.title || inspectResult.site
         : undefined;
 
+      const hasFfmpeg = binaries.some(
+        (b) => b.id === "ffmpeg" && b.source !== "missing",
+      );
+      const pickedFormat = selectedFormatId
+        ? inspectResult.formats.find((f) => f.formatId === selectedFormatId)
+        : undefined;
+      const effectiveFormatId =
+        selectedFormatId &&
+        pickedFormat &&
+        pickedFormat.hasVideo &&
+        !pickedFormat.hasAudio &&
+        hasFfmpeg
+          ? `${selectedFormatId}+bestaudio/${selectedFormatId}`
+          : selectedFormatId || undefined;
+
       const requests: EnqueueRequest[] = chosen.map((item) => ({
         url: item.url,
         title: item.title || inspectResult.title,
         mediaKind: item.mediaKind,
         engineTier:
           inspectResult.tier === "htmlScrape" ? "direct" : inspectResult.tier,
-        formatId: selectedFormatId || undefined,
+        formatId: effectiveFormatId,
         convertTo: convertTo === "native" ? undefined : convertTo,
         galleryFolder: folder,
         galleryGroupId,

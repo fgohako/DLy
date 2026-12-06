@@ -448,3 +448,39 @@ async fn html_scraper_detects_captcha_interstitial_and_router_waterfall() {
 
     server.abort();
 }
+
+#[test]
+fn error_classifier_progress_ansi_and_flat_playlist_url_regression() {
+    use dly_lib::engine::{classify_error_text, parse_progress_line};
+    use dly_lib::extractors::ytdlp::parse_ytdlp_json;
+
+    // Must not falsely flag words containing "eme" (scheme, element, requirement) as DRM.
+    let scheme_err = classify_error_text(
+        "ERROR: Unsupported URL scheme or missing element requirement",
+        "https://example.com/item",
+    );
+    assert_ne!(scheme_err.code(), "DRM_PROTECTED");
+
+    let real_drm = classify_error_text(
+        "ERROR: [crunchyroll] This video uses Widevine DRM",
+        "https://example.com/drm",
+    );
+    assert_eq!(real_drm.code(), "DRM_PROTECTED");
+
+    // Strip ANSI escape codes around progress percentages.
+    let tick = parse_progress_line("\u{1b}[0;94mdly:\u{1b}[0m 42.5%| 1.25MiB/s|00:08").unwrap();
+    assert!((tick.percent - 42.5).abs() < 0.01);
+    assert_eq!(tick.speed.as_deref(), Some("1.25MiB/s"));
+    assert_eq!(tick.eta.as_deref(), Some("00:08"));
+
+    // Flat playlist entry providing `url` instead of `webpage_url`.
+    let playlist_json = r#"{
+        "_type": "playlist",
+        "title": "Sample Mix",
+        "entries": [
+            {"id": "v1", "title": "First", "url": "https://video.example/watch?v=1"}
+        ]
+    }"#;
+    let parsed = parse_ytdlp_json(playlist_json, "https://video.example/playlist").unwrap();
+    assert_eq!(parsed.items[0].url, "https://video.example/watch?v=1");
+}

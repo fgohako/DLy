@@ -2,7 +2,7 @@ use crate::db::{AppSettings, BinaryStateRow, Database};
 use crate::error::{DlyError, DlyResult};
 use crate::paths::managed_bin_dir;
 use chrono::{DateTime, Duration, Utc};
-use futures_util::StreamExt;
+use futures_util::{future::join_all, StreamExt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -10,7 +10,16 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration as StdDuration;
 use tokio::io::AsyncWriteExt;
+
+pub fn build_http_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(concat!("DLy/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(StdDuration::from_secs(20))
+        .read_timeout(StdDuration::from_secs(90))
+        .build()
+}
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -140,8 +149,46 @@ pub struct BinaryStatus {
     pub skip_install_reason: Option<String>,
 }
 
+fn common_binary_dirs() -> Vec<PathBuf> {
+    let mut dirs_list = Vec::new();
+    #[cfg(unix)]
+    {
+        if let Some(home) = dirs::home_dir() {
+            dirs_list.push(home.join(".local/bin"));
+            dirs_list.push(home.join(".deno/bin"));
+            dirs_list.push(home.join(".cargo/bin"));
+        }
+        dirs_list.push(PathBuf::from("/usr/local/bin"));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local_app) = dirs::data_local_dir() {
+            dirs_list.push(local_app.join("Microsoft\\WinGet\\Links"));
+        }
+        if let Some(home) = dirs::home_dir() {
+            dirs_list.push(home.join("scoop\\shims"));
+            dirs_list.push(home.join(".deno\\bin"));
+        }
+        dirs_list.push(PathBuf::from(r"C:\ProgramData\chocolatey\bin"));
+    }
+    dirs_list
+}
+
+fn find_in_path_or_common(exe_name: &str) -> Option<PathBuf> {
+    if let Ok(path_hit) = which::which(exe_name) {
+        return Some(path_hit);
+    }
+    for dir in common_binary_dirs() {
+        let candidate = dir.join(exe_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 /// Resolves an engine binary deterministically:
-/// 1) Custom user-configured path -> 2) Managed app-local `bin/` -> 3) System `PATH` (or `node` for `Deno`).
+/// 1) Custom user-configured path -> 2) Managed app-local `bin/` -> 3) System `PATH` / common install dirs (or `node` for `Deno`).
 pub fn resolve_binary(
     tool: ManagedTool,
     custom_path: Option<&str>,
@@ -169,7 +216,7 @@ pub fn resolve_binary(
         };
     }
 
-    if let Ok(path_hit) = which::which(tool.executable_name()) {
+    if let Some(path_hit) = find_in_path_or_common(tool.executable_name()) {
         return ResolvedBinary {
             tool,
             source: BinarySource::SystemPath,
@@ -179,7 +226,8 @@ pub fn resolve_binary(
     }
 
     if tool == ManagedTool::Deno {
-        if let Ok(node_hit) = which::which("node") {
+        let node_name = if cfg!(windows) { "node.exe" } else { "node" };
+        if let Some(node_hit) = find_in_path_or_common(node_name) {
             return ResolvedBinary {
                 tool,
                 source: BinarySource::SystemPath,
@@ -210,7 +258,7 @@ pub fn resolve_ffprobe(custom_ffmpeg: Option<&str>, bin_dir: &Path) -> Option<Pa
     if managed.is_file() {
         return Some(managed);
     }
-    which::which(ffprobe_executable_name()).ok()
+    find_in_path_or_common(ffprobe_executable_name())
 }
 
 pub fn custom_path_for_tool(settings: &AppSettings, tool: ManagedTool) -> Option<&str> {
@@ -289,7 +337,48 @@ pub fn parse_sha256_manifest(manifest: &str, asset_name: &str) -> Option<String>
         return Some(non_empty_lines[0].to_ascii_lowercase());
     }
 
-    for line in non_empty_lines {
+    let mut ps_hash: Option<String> = None;
+    let mut ps_hash_count = 0usize;
+    let mut ps_path_matches = false;
+
+    for line in &non_empty_lines {
+        if let Some((key, val)) = line.split_once(':') {
+            let k = key.trim().to_ascii_lowercase();
+            let v = val.trim();
+            if k == "hash" && is_valid_sha256_hex(v) {
+                ps_hash = Some(v.to_ascii_lowercase());
+                ps_hash_count += 1;
+            } else if k == "path" {
+                let normalized = v.replace('\\', "/");
+                let entry_base = Path::new(normalized.as_str())
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                if v.ends_with(asset_name) || entry_base == target_base {
+                    ps_path_matches = true;
+                }
+            }
+            continue;
+        }
+
+        // BSD format: SHA256 (filename) = <64-hex>
+        if let Some((lhs, rhs)) = line.split_once('=') {
+            let hash = rhs.trim();
+            if is_valid_sha256_hex(hash) {
+                if let (Some(open), Some(close)) = (lhs.find('('), lhs.rfind(')')) {
+                    let fname = lhs[open + 1..close].trim();
+                    let entry_base = Path::new(fname)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(fname);
+                    if fname == asset_name || entry_base == target_base {
+                        return Some(hash.to_ascii_lowercase());
+                    }
+                }
+            }
+            continue;
+        }
+
         let mut parts = line.split_whitespace();
         let Some(hash) = parts.next() else {
             continue;
@@ -310,6 +399,12 @@ pub fn parse_sha256_manifest(manifest: &str, asset_name: &str) -> Option<String>
         }
     }
 
+    if let Some(hash) = ps_hash {
+        if ps_path_matches || ps_hash_count == 1 {
+            return Some(hash);
+        }
+    }
+
     None
 }
 
@@ -320,6 +415,25 @@ pub fn extract_github_digest(digest: Option<&str>) -> Option<String> {
         Some(hex.to_ascii_lowercase())
     } else {
         None
+    }
+}
+
+fn rename_with_retry(src: &Path, dst: &Path) -> io::Result<()> {
+    let backoffs_ms = [150u64, 300, 600, 1000];
+    let mut attempt = 0usize;
+    loop {
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let retryable = err.kind() == io::ErrorKind::PermissionDenied
+                    || matches!(err.raw_os_error(), Some(5 | 32));
+                if !retryable || attempt >= backoffs_ms.len() {
+                    return Err(err);
+                }
+                std::thread::sleep(StdDuration::from_millis(backoffs_ms[attempt]));
+                attempt += 1;
+            }
+        }
     }
 }
 
@@ -343,10 +457,10 @@ pub fn atomic_swap_with_rollback(staged: &Path, target: &Path) -> DlyResult<()> 
 
     let had_existing = target.exists();
     if had_existing {
-        fs::rename(target, &backup)?;
+        rename_with_retry(target, &backup)?;
     }
 
-    match fs::rename(staged, target) {
+    match rename_with_retry(staged, target) {
         Ok(()) => {
             if had_existing {
                 let _ = fs::remove_file(&backup);
@@ -355,7 +469,7 @@ pub fn atomic_swap_with_rollback(staged: &Path, target: &Path) -> DlyResult<()> 
         }
         Err(err) => {
             if had_existing && backup.exists() {
-                let _ = fs::rename(&backup, target);
+                let _ = rename_with_retry(&backup, target);
             }
             Err(DlyError::Io(err))
         }
@@ -547,6 +661,7 @@ struct ApiAsset {
 
 struct TargetAssetSpec {
     api_url: &'static str,
+    direct_base_url: Option<&'static str>,
     is_array_response: bool,
     asset_name: &'static str,
     checksum_asset: &'static str,
@@ -559,78 +674,129 @@ fn target_asset_spec(tool: ManagedTool) -> DlyResult<TargetAssetSpec> {
     match (tool, os, arch) {
         (ManagedTool::YtDlp, "linux", "x86_64") => Ok(TargetAssetSpec {
             api_url: "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest",
+            direct_base_url: Some("https://github.com/yt-dlp/yt-dlp/releases/latest/download"),
             is_array_response: false,
             asset_name: "yt-dlp_linux",
             checksum_asset: "SHA2-256SUMS",
         }),
         (ManagedTool::YtDlp, "linux", "aarch64") => Ok(TargetAssetSpec {
             api_url: "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest",
+            direct_base_url: Some("https://github.com/yt-dlp/yt-dlp/releases/latest/download"),
             is_array_response: false,
             asset_name: "yt-dlp_linux_aarch64",
             checksum_asset: "SHA2-256SUMS",
         }),
         (ManagedTool::YtDlp, "windows", "x86_64") => Ok(TargetAssetSpec {
             api_url: "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest",
+            direct_base_url: Some("https://github.com/yt-dlp/yt-dlp/releases/latest/download"),
             is_array_response: false,
             asset_name: "yt-dlp.exe",
             checksum_asset: "SHA2-256SUMS",
         }),
+        (ManagedTool::YtDlp, "windows", "aarch64") => Ok(TargetAssetSpec {
+            api_url: "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest",
+            direct_base_url: Some("https://github.com/yt-dlp/yt-dlp/releases/latest/download"),
+            is_array_response: false,
+            asset_name: "yt-dlp_arm64.exe",
+            checksum_asset: "SHA2-256SUMS",
+        }),
+        (ManagedTool::YtDlp, "windows", "x86") => Ok(TargetAssetSpec {
+            api_url: "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest",
+            direct_base_url: Some("https://github.com/yt-dlp/yt-dlp/releases/latest/download"),
+            is_array_response: false,
+            asset_name: "yt-dlp_x86.exe",
+            checksum_asset: "SHA2-256SUMS",
+        }),
         (ManagedTool::GalleryDl, "linux", "x86_64") => Ok(TargetAssetSpec {
             api_url: "https://codeberg.org/api/v1/repos/mikf/gallery-dl/releases?limit=1",
+            direct_base_url: None,
             is_array_response: true,
             asset_name: "gallery-dl.bin",
             checksum_asset: "SHA256SUMS",
         }),
         (ManagedTool::GalleryDl, "windows", "x86_64") => Ok(TargetAssetSpec {
             api_url: "https://codeberg.org/api/v1/repos/mikf/gallery-dl/releases?limit=1",
+            direct_base_url: None,
             is_array_response: true,
             asset_name: "gallery-dl.exe",
             checksum_asset: "SHA256SUMS",
         }),
+        (ManagedTool::GalleryDl, "windows", "x86") => Ok(TargetAssetSpec {
+            api_url: "https://codeberg.org/api/v1/repos/mikf/gallery-dl/releases?limit=1",
+            direct_base_url: None,
+            is_array_response: true,
+            asset_name: "gallery-dl_x86.exe",
+            checksum_asset: "SHA256SUMS",
+        }),
         (ManagedTool::Ffmpeg, "linux", "x86_64") => Ok(TargetAssetSpec {
             api_url: "https://api.github.com/repos/yt-dlp/FFmpeg-Builds/releases/latest",
+            direct_base_url: Some(
+                "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download",
+            ),
             is_array_response: false,
             asset_name: "ffmpeg-master-latest-linux64-gpl.tar.xz",
             checksum_asset: "checksums.sha256",
         }),
         (ManagedTool::Ffmpeg, "linux", "aarch64") => Ok(TargetAssetSpec {
             api_url: "https://api.github.com/repos/yt-dlp/FFmpeg-Builds/releases/latest",
+            direct_base_url: Some(
+                "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download",
+            ),
             is_array_response: false,
             asset_name: "ffmpeg-master-latest-linuxarm64-gpl.tar.xz",
             checksum_asset: "checksums.sha256",
         }),
         (ManagedTool::Ffmpeg, "windows", "x86_64") => Ok(TargetAssetSpec {
             api_url: "https://api.github.com/repos/yt-dlp/FFmpeg-Builds/releases/latest",
+            direct_base_url: Some(
+                "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download",
+            ),
             is_array_response: false,
             asset_name: "ffmpeg-master-latest-win64-gpl.zip",
             checksum_asset: "checksums.sha256",
         }),
+        (ManagedTool::Ffmpeg, "windows", "x86") => Ok(TargetAssetSpec {
+            api_url: "https://api.github.com/repos/yt-dlp/FFmpeg-Builds/releases/latest",
+            direct_base_url: Some(
+                "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download",
+            ),
+            is_array_response: false,
+            asset_name: "ffmpeg-master-latest-win32-gpl.zip",
+            checksum_asset: "checksums.sha256",
+        }),
         (ManagedTool::Ffmpeg, "windows", "aarch64") => Ok(TargetAssetSpec {
             api_url: "https://api.github.com/repos/yt-dlp/FFmpeg-Builds/releases/latest",
+            direct_base_url: Some(
+                "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download",
+            ),
             is_array_response: false,
             asset_name: "ffmpeg-master-latest-winarm64-gpl.zip",
             checksum_asset: "checksums.sha256",
         }),
         (ManagedTool::Deno, "linux", "x86_64") => Ok(TargetAssetSpec {
             api_url: "https://api.github.com/repos/denoland/deno/releases/latest",
+            direct_base_url: Some("https://github.com/denoland/deno/releases/latest/download"),
             is_array_response: false,
             asset_name: "deno-x86_64-unknown-linux-gnu.zip",
             checksum_asset: "deno-x86_64-unknown-linux-gnu.zip.sha256sum",
         }),
         (ManagedTool::Deno, "linux", "aarch64") => Ok(TargetAssetSpec {
             api_url: "https://api.github.com/repos/denoland/deno/releases/latest",
+            direct_base_url: Some("https://github.com/denoland/deno/releases/latest/download"),
             is_array_response: false,
             asset_name: "deno-aarch64-unknown-linux-gnu.zip",
             checksum_asset: "deno-aarch64-unknown-linux-gnu.zip.sha256sum",
         }),
         (ManagedTool::Deno, "windows", "x86_64") => Ok(TargetAssetSpec {
             api_url: "https://api.github.com/repos/denoland/deno/releases/latest",
+            direct_base_url: Some("https://github.com/denoland/deno/releases/latest/download"),
             is_array_response: false,
             asset_name: "deno-x86_64-pc-windows-msvc.zip",
             checksum_asset: "deno-x86_64-pc-windows-msvc.zip.sha256sum",
         }),
         (ManagedTool::Deno, "windows", "aarch64") => Ok(TargetAssetSpec {
             api_url: "https://api.github.com/repos/denoland/deno/releases/latest",
+            direct_base_url: Some("https://github.com/denoland/deno/releases/latest/download"),
             is_array_response: false,
             asset_name: "deno-aarch64-pc-windows-msvc.zip",
             checksum_asset: "deno-aarch64-pc-windows-msvc.zip.sha256sum",
@@ -642,14 +808,22 @@ fn target_asset_spec(tool: ManagedTool) -> DlyResult<TargetAssetSpec> {
     }
 }
 
-pub async fn fetch_remote_release(
+async fn fetch_via_release_api(
     client: &reqwest::Client,
     tool: ManagedTool,
+    spec: &TargetAssetSpec,
 ) -> DlyResult<RemoteReleaseInfo> {
-    let spec = target_asset_spec(tool)?;
+    let ua = concat!("DLy/", env!("CARGO_PKG_VERSION"));
+    let accept = if spec.is_array_response {
+        "application/json"
+    } else {
+        "application/vnd.github+json"
+    };
+
     let resp = client
         .get(spec.api_url)
-        .header(reqwest::header::USER_AGENT, "DLy/0.1.0")
+        .header(reqwest::header::USER_AGENT, ua)
+        .header(reqwest::header::ACCEPT, accept)
         .send()
         .await?
         .error_for_status()?;
@@ -680,7 +854,7 @@ pub async fn fetch_remote_release(
     {
         let text = client
             .get(&checksum_asset.browser_download_url)
-            .header(reqwest::header::USER_AGENT, "DLy/0.1.0")
+            .header(reqwest::header::USER_AGENT, ua)
             .send()
             .await?
             .error_for_status()?
@@ -707,6 +881,71 @@ pub async fn fetch_remote_release(
     })
 }
 
+async fn fetch_via_direct_download(
+    client: &reqwest::Client,
+    tool: ManagedTool,
+    spec: &TargetAssetSpec,
+    base_url: &str,
+) -> DlyResult<RemoteReleaseInfo> {
+    let ua = concat!("DLy/", env!("CARGO_PKG_VERSION"));
+    let checksum_url = format!("{base_url}/{}", spec.checksum_asset);
+    let text = client
+        .get(&checksum_url)
+        .header(reqwest::header::USER_AGENT, ua)
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+
+    let sha256 =
+        parse_sha256_manifest(&text, spec.asset_name).ok_or_else(|| DlyError::ChecksumMissing {
+            tool: tool.id().to_string(),
+            asset: spec.asset_name.to_string(),
+        })?;
+
+    Ok(RemoteReleaseInfo {
+        tool,
+        tag: String::from("latest"),
+        asset_name: spec.asset_name.to_string(),
+        download_url: format!("{base_url}/{}", spec.asset_name),
+        sha256,
+    })
+}
+
+pub async fn fetch_remote_release(
+    client: &reqwest::Client,
+    tool: ManagedTool,
+) -> DlyResult<RemoteReleaseInfo> {
+    let spec = target_asset_spec(tool)?;
+
+    let mut api_err: Option<DlyError> = None;
+    for attempt in 0..2 {
+        match fetch_via_release_api(client, tool, &spec).await {
+            Ok(info) => return Ok(info),
+            Err(err) => {
+                api_err = Some(err);
+                if attempt == 0 {
+                    tokio::time::sleep(StdDuration::from_millis(350)).await;
+                }
+            }
+        }
+    }
+
+    if let Some(base) = spec.direct_base_url {
+        if let Ok(info) = fetch_via_direct_download(client, tool, &spec, base).await {
+            return Ok(info);
+        }
+    }
+
+    Err(api_err.unwrap_or_else(|| {
+        DlyError::Extraction(format!(
+            "failed to fetch release metadata for {}",
+            tool.id()
+        ))
+    }))
+}
+
 pub fn should_skip_update_check(last_checked_at: Option<&str>, force: bool) -> bool {
     if force {
         return false;
@@ -727,6 +966,7 @@ pub async fn check_binary_updates(
 ) -> DlyResult<Vec<BinaryStateRow>> {
     let now = Utc::now().to_rfc3339();
     let mut results = Vec::new();
+    let mut first_err: Option<DlyError> = None;
 
     for tool in ManagedTool::all() {
         let existing = db.get_binary_state(tool.id())?;
@@ -737,7 +977,19 @@ pub async fn check_binary_updates(
             }
         }
 
-        let remote = fetch_remote_release(client, tool).await?;
+        let remote = match fetch_remote_release(client, tool).await {
+            Ok(r) => r,
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                if let Some(row) = existing {
+                    results.push(row);
+                }
+                continue;
+            }
+        };
+
         let mut next = existing.unwrap_or(BinaryStateRow {
             tool: tool.id().to_string(),
             version: None,
@@ -770,6 +1022,12 @@ pub async fn check_binary_updates(
         results.push(next);
     }
 
+    if results.is_empty() {
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+    }
+
     Ok(results)
 }
 
@@ -790,10 +1048,13 @@ pub async fn probe_tool_version(path: &Path, tool: ManagedTool) -> Option<String
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let output = tokio::time::timeout(std::time::Duration::from_secs(3), cmd.output())
+    let output = tokio::time::timeout(StdDuration::from_secs(12), cmd.output())
         .await
         .ok()?
         .ok()?;
+    if !output.status.success() {
+        return None;
+    }
     let stdout = String::from_utf8_lossy(&output.stdout);
     stdout
         .lines()
@@ -808,17 +1069,28 @@ pub async fn collect_binary_statuses(
     db: &Database,
 ) -> DlyResult<Vec<BinaryStatus>> {
     let bin_dir = managed_bin_dir(app_data_dir);
-    let mut out = Vec::with_capacity(4);
-
+    let mut prepared = Vec::with_capacity(4);
     for tool in ManagedTool::all() {
         let resolved = resolve_binary(tool, custom_path_for_tool(settings, tool), &bin_dir);
         let state = db.get_binary_state(tool.id())?;
-        let version = match &resolved.path {
-            Some(p) => probe_tool_version(p, tool)
-                .await
-                .or_else(|| state.as_ref().and_then(|s| s.version.clone())),
-            None => None,
-        };
+        prepared.push((tool, resolved, state));
+    }
+
+    let version_futs = prepared.iter().map(|(tool, resolved, state)| {
+        let path_opt = resolved.path.clone();
+        let fallback_ver = state.as_ref().and_then(|s| s.version.clone());
+        let t = *tool;
+        async move {
+            match path_opt {
+                Some(p) => probe_tool_version(&p, t).await.or(fallback_ver),
+                None => None,
+            }
+        }
+    });
+    let versions = join_all(version_futs).await;
+
+    let mut out = Vec::with_capacity(4);
+    for ((tool, resolved, state), version) in prepared.into_iter().zip(versions) {
         let skip_install_reason =
             if tool == ManagedTool::Deno && resolved.source == BinarySource::SystemPath {
                 Some(format!(

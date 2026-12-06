@@ -50,10 +50,7 @@ impl AppState {
         let db = Arc::new(Database::open(&db_file).map_err(|e| e.to_string())?);
         let default_dl = Self::default_download_dir_str()?;
         let settings = db.load_settings(&default_dl).map_err(|e| e.to_string())?;
-        let http = reqwest::Client::builder()
-            .user_agent("DLy/0.1.0")
-            .build()
-            .map_err(|e| e.to_string())?;
+        let http = updater::build_http_client().map_err(|e| e.to_string())?;
         let binary_usage = Arc::new(BinaryUsageTracker::new());
         let queue = QueueManager::new(
             Arc::clone(&db),
@@ -163,9 +160,10 @@ async fn install_missing_binaries(
         .await
         .map_err(fmt_err)?;
 
+    let mut failures: Vec<String> = Vec::new();
     for status in initial {
         if status.source == updater::BinarySource::Missing {
-            updater::install_or_update_tool(
+            if let Err(err) = updater::install_or_update_tool(
                 status.tool,
                 &state.app_data_dir,
                 &settings,
@@ -175,8 +173,17 @@ async fn install_missing_binaries(
                 false,
             )
             .await
-            .map_err(fmt_err)?;
+            {
+                failures.push(format!("{}: {}", status.id, err));
+            }
         }
+    }
+
+    if !failures.is_empty() {
+        return Err(fmt_err(DlyError::BinaryMissing {
+            tool: String::from("dependencies"),
+            reason: failures.join(" | "),
+        }));
     }
 
     updater::collect_binary_statuses(&state.app_data_dir, &settings, &state.db)

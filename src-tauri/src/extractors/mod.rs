@@ -196,17 +196,27 @@ pub async fn inspect_url(
         }
     }
 
+    let details: String = warnings.join(" | ").chars().take(500).collect();
+
     if !missing_tools.is_empty() {
+        let extra = if details.is_empty() {
+            String::new()
+        } else {
+            format!(" ({details})")
+        };
         return Err(DlyError::BinaryMissing {
             tool: missing_tools.join(", "),
             reason: format!(
-                "No media extracted directly or from HTML; install {} in Settings to inspect this site",
+                "No media extracted directly or from HTML; install {} in Settings to inspect this site{extra}",
                 missing_tools.join(" / ")
             ),
         });
     }
 
-    Err(DlyError::UnsupportedUrl(format!(
-        "No downloadable video, audio, image, or GIF media found at {url_str}"
-    )))
+    let reason = if details.is_empty() {
+        format!("No downloadable video, audio, image, or GIF media found at {url_str}")
+    } else {
+        format!("No downloadable media found at {url_str} ({details})")
+    };
+    Err(DlyError::UnsupportedUrl(reason))
 }

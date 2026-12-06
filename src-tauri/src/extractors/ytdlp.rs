@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
 
@@ -20,12 +20,34 @@ pub struct JsRuntimeSpec {
     pub path: PathBuf,
 }
 
+async fn read_lossy_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<Option<String>> {
+    buf.clear();
+    let n = reader.read_until(b'\n', buf).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    let line = String::from_utf8_lossy(buf)
+        .trim_end_matches(['\r', '\n'])
+        .to_string();
+    Ok(Some(line))
+}
+
+fn is_unsupported_js_runtimes_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    (lower.contains("no such option") || lower.contains("unrecognized arguments"))
+        && lower.contains("--js-runtimes")
+}
+
 #[derive(Debug, Deserialize)]
 struct YtDlpRawRoot {
     #[serde(rename = "_type")]
     kind: Option<String>,
     id: Option<String>,
     title: Option<String>,
+    url: Option<String>,
     webpage_url: Option<String>,
     original_url: Option<String>,
     extractor_key: Option<String>,
@@ -195,7 +217,10 @@ pub fn parse_ytdlp_json(raw: &str, source_url: &str) -> DlyResult<InspectResult>
             };
             let entry_url = entry
                 .webpage_url
+                .or(entry.url)
                 .or(entry.original_url)
+                .map(|s| s.trim().to_string())
+                .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
                 .unwrap_or_else(|| source_url.to_string());
             let formats = build_format_options(&entry.formats);
             let ext = entry.ext.as_deref().and_then(sanitize_extension);
@@ -335,6 +360,46 @@ pub fn build_common_args(
     args
 }
 
+async fn run_inspect_ytdlp_once(
+    ytdlp_path: &Path,
+    ffmpeg_path: Option<&Path>,
+    js_runtime: Option<&JsRuntimeSpec>,
+    url: &str,
+    headers: &HashMap<String, String>,
+    auth: &RequestAuth,
+    timeout_secs: u64,
+) -> Result<InspectResult, (Option<String>, DlyError)> {
+    let mut cmd = Command::new(ytdlp_path);
+    cmd.args(build_common_args(ffmpeg_path, js_runtime, headers, auth))
+        .args(["-J", "--flat-playlist", "--", url])
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    configure_background_command(&mut cmd);
+
+    let output = tokio::time::timeout(Duration::from_secs(timeout_secs.max(5)), cmd.output())
+        .await
+        .map_err(|_| {
+            (
+                None,
+                DlyError::Extraction("yt-dlp inspection timed out".to_string()),
+            )
+        })?
+        .map_err(|e| (None, DlyError::Io(e)))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let err = classify_error_text(&stderr, url);
+        return Err((Some(stderr), err));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_ytdlp_json(&stdout, url).map_err(|e| (None, e))
+}
+
 pub async fn inspect_ytdlp(
     ytdlp_path: &Path,
     ffmpeg_path: Option<&Path>,
@@ -344,30 +409,39 @@ pub async fn inspect_ytdlp(
     auth: &RequestAuth,
     timeout_secs: u64,
 ) -> DlyResult<InspectResult> {
-    let mut cmd = Command::new(ytdlp_path);
-    cmd.args(build_common_args(ffmpeg_path, js_runtime, headers, auth))
-        .args(["-J", "--flat-playlist", "--", url])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    configure_background_command(&mut cmd);
-
-    let output = tokio::time::timeout(Duration::from_secs(timeout_secs.max(5)), cmd.output())
-        .await
-        .map_err(|_| DlyError::Extraction("yt-dlp inspection timed out".to_string()))??;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(classify_error_text(&stderr, url));
+    match run_inspect_ytdlp_once(
+        ytdlp_path,
+        ffmpeg_path,
+        js_runtime,
+        url,
+        headers,
+        auth,
+        timeout_secs,
+    )
+    .await
+    {
+        Ok(res) => Ok(res),
+        Err((Some(stderr), _err))
+            if js_runtime.is_some() && is_unsupported_js_runtimes_error(&stderr) =>
+        {
+            run_inspect_ytdlp_once(
+                ytdlp_path,
+                ffmpeg_path,
+                None,
+                url,
+                headers,
+                auth,
+                timeout_secs,
+            )
+            .await
+            .map_err(|(_, retry_err)| retry_err)
+        }
+        Err((_, err)) => Err(err),
     }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_ytdlp_json(&stdout, url)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn download_ytdlp<P, C>(
+async fn run_download_ytdlp_once<P, C>(
     ytdlp_path: &Path,
     ffmpeg_path: Option<&Path>,
     js_runtime: Option<&JsRuntimeSpec>,
@@ -377,22 +451,26 @@ pub async fn download_ytdlp<P, C>(
     filename_template: Option<&str>,
     headers: &HashMap<String, String>,
     auth: &RequestAuth,
-    on_pid: P,
-    on_progress: C,
+    on_pid: &mut P,
+    on_progress: &C,
     mut cancel_rx: watch::Receiver<bool>,
-) -> DlyResult<PathBuf>
+) -> Result<PathBuf, (Option<String>, DlyError)>
 where
-    P: FnOnce(u32) + Send,
+    P: FnMut(u32) + Send,
     C: Fn(ProgressUpdate) + Send + Sync,
 {
     if *cancel_rx.borrow() {
-        return Err(DlyError::Cancelled);
+        return Err((None, DlyError::Cancelled));
     }
 
-    tokio::fs::create_dir_all(output_dir).await?;
+    tokio::fs::create_dir_all(output_dir)
+        .await
+        .map_err(|e| (None, DlyError::Io(e)))?;
 
     let mut args = build_common_args(ffmpeg_path, js_runtime, headers, auth);
     args.extend([
+        String::from("--no-simulate"),
+        String::from("--progress"),
         String::from("--progress-template"),
         String::from("dly:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s"),
         String::from("--print"),
@@ -410,6 +488,13 @@ where
     if let Some(fmt) = format_id.map(str::trim).filter(|s| !s.is_empty()) {
         args.push(String::from("-f"));
         args.push(fmt.to_string());
+    } else {
+        args.push(String::from("-f"));
+        args.push(if ffmpeg_path.is_some() {
+            String::from("bv*+ba/b")
+        } else {
+            String::from("b/best")
+        });
     }
 
     args.push(String::from("--"));
@@ -417,13 +502,15 @@ where
 
     let mut cmd = Command::new(ytdlp_path);
     cmd.args(args)
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     configure_background_command(&mut cmd);
 
-    let mut child = cmd.spawn()?;
+    let mut child = cmd.spawn().map_err(|e| (None, DlyError::Io(e)))?;
     let child_pid = child.id();
     if let Some(pid) = child_pid {
         on_pid(pid);
@@ -435,8 +522,9 @@ where
     let stderr_handle = tokio::spawn(async move {
         let mut collected = String::new();
         if let Some(err_stream) = stderr {
-            let mut lines = BufReader::new(err_stream).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut reader = BufReader::new(err_stream);
+            let mut buf = Vec::new();
+            while let Ok(Some(line)) = read_lossy_line(&mut reader, &mut buf).await {
                 if collected.len() < 4096 {
                     collected.push_str(&line);
                     collected.push('\n');
@@ -447,7 +535,8 @@ where
     });
 
     let mut printed_path: Option<PathBuf> = None;
-    let mut stdout_lines = stdout.map(|s| BufReader::new(s).lines());
+    let mut stdout_reader = stdout.map(BufReader::new);
+    let mut stdout_buf = Vec::new();
 
     loop {
         if *cancel_rx.borrow() {
@@ -456,7 +545,7 @@ where
             }
             let _ = child.kill().await;
             let _ = child.wait().await;
-            return Err(DlyError::Cancelled);
+            return Err((None, DlyError::Cancelled));
         }
 
         tokio::select! {
@@ -467,16 +556,16 @@ where
                     }
                     let _ = child.kill().await;
                     let _ = child.wait().await;
-                    return Err(DlyError::Cancelled);
+                    return Err((None, DlyError::Cancelled));
                 }
             }
             line_res = async {
-                match &mut stdout_lines {
-                    Some(lines) => lines.next_line().await,
+                match &mut stdout_reader {
+                    Some(reader) => read_lossy_line(reader, &mut stdout_buf).await,
                     None => Ok(None),
                 }
             } => {
-                match line_res? {
+                match line_res.map_err(|e| (None, DlyError::Io(e)))? {
                     Some(line) => {
                         if let Some(raw_out) = line.trim().strip_prefix("dly-out:") {
                             let path = PathBuf::from(raw_out.trim());
@@ -500,11 +589,12 @@ where
         }
     }
 
-    let status = child.wait().await?;
+    let status = child.wait().await.map_err(|e| (None, DlyError::Io(e)))?;
     let stderr_text = stderr_handle.await.unwrap_or_default();
 
     if !status.success() {
-        return Err(classify_error_text(&stderr_text, url));
+        let err = classify_error_text(&stderr_text, url);
+        return Err((Some(stderr_text), err));
     }
 
     if let Some(path) = printed_path.filter(|p| p.is_file()) {
@@ -512,11 +602,74 @@ where
     }
 
     find_newest_file(output_dir).ok_or_else(|| {
-        DlyError::Extraction(format!(
-            "yt-dlp exited successfully but no file found in {}",
-            output_dir.display()
-        ))
+        (
+            Some(stderr_text),
+            DlyError::Extraction(format!(
+                "yt-dlp exited successfully but no file found in {}",
+                output_dir.display()
+            )),
+        )
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn download_ytdlp<P, C>(
+    ytdlp_path: &Path,
+    ffmpeg_path: Option<&Path>,
+    js_runtime: Option<&JsRuntimeSpec>,
+    url: &str,
+    output_dir: &Path,
+    format_id: Option<&str>,
+    filename_template: Option<&str>,
+    headers: &HashMap<String, String>,
+    auth: &RequestAuth,
+    mut on_pid: P,
+    on_progress: C,
+    cancel_rx: watch::Receiver<bool>,
+) -> DlyResult<PathBuf>
+where
+    P: FnMut(u32) + Send,
+    C: Fn(ProgressUpdate) + Send + Sync,
+{
+    match run_download_ytdlp_once(
+        ytdlp_path,
+        ffmpeg_path,
+        js_runtime,
+        url,
+        output_dir,
+        format_id,
+        filename_template,
+        headers,
+        auth,
+        &mut on_pid,
+        &on_progress,
+        cancel_rx.clone(),
+    )
+    .await
+    {
+        Ok(path) => Ok(path),
+        Err((Some(stderr), _err))
+            if js_runtime.is_some() && is_unsupported_js_runtimes_error(&stderr) =>
+        {
+            run_download_ytdlp_once(
+                ytdlp_path,
+                ffmpeg_path,
+                None,
+                url,
+                output_dir,
+                format_id,
+                filename_template,
+                headers,
+                auth,
+                &mut on_pid,
+                &on_progress,
+                cancel_rx,
+            )
+            .await
+            .map_err(|(_, retry_err)| retry_err)
+        }
+        Err((_, err)) => Err(err),
+    }
 }
 
 fn find_newest_file(dir: &Path) -> Option<PathBuf> {
