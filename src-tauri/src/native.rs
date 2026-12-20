@@ -421,6 +421,7 @@ pub fn native_message_to_enqueue(
         cookie_file: None,
         cookies_from_browser: None,
         cookie_header,
+        ..Default::default()
     })
 }
 

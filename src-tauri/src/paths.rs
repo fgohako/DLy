@@ -55,6 +55,7 @@ pub enum FolderOrganization {
     ByMediaType,
     Flat,
     BySite,
+    ByDate,
 }
 
 impl FolderOrganization {
@@ -63,6 +64,7 @@ impl FolderOrganization {
             Self::ByMediaType => "byMediaType",
             Self::Flat => "flat",
             Self::BySite => "bySite",
+            Self::ByDate => "byDate",
         }
     }
 
@@ -70,9 +72,91 @@ impl FolderOrganization {
         match s.trim().to_ascii_lowercase().as_str() {
             "flat" => Self::Flat,
             "bysite" | "by_site" | "by-site" => Self::BySite,
+            "bydate" | "by_date" | "by-date" => Self::ByDate,
             _ => Self::ByMediaType,
         }
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FilenameTokens<'a> {
+    pub title: &'a str,
+    pub site: &'a str,
+    pub uploader: &'a str,
+    pub id: &'a str,
+    pub date: &'a str,
+    pub ext: &'a str,
+    pub resolution: &'a str,
+}
+
+pub fn render_filename_template(template: &str, tokens: &FilenameTokens<'_>) -> String {
+    let base = if template.trim().is_empty() {
+        "{title} [{id}]"
+    } else {
+        template.trim()
+    };
+    let rendered = base
+        .replace("{title}", tokens.title)
+        .replace("{site}", tokens.site)
+        .replace("{uploader}", tokens.uploader)
+        .replace("{id}", tokens.id)
+        .replace("{date}", tokens.date)
+        .replace("{ext}", tokens.ext)
+        .replace("{resolution}", tokens.resolution);
+    sanitize_filename(&rendered)
+}
+
+pub fn to_ytdlp_output_template(template: &str) -> String {
+    let raw = if template.trim().is_empty() {
+        "{title} [{id}]"
+    } else {
+        template.trim()
+    };
+    let mut out = raw
+        .replace("{title}", "%(title).120s")
+        .replace("{site}", "%(extractor_key)s")
+        .replace("{uploader}", "%(uploader,channel|unknown).60s")
+        .replace("{id}", "%(id)s")
+        .replace("{date}", "%(upload_date>%Y-%m-%d,epoch>%Y-%m-%d)s")
+        .replace("{resolution}", "%(resolution,height|best)s")
+        .replace(".{ext}", "")
+        .replace("{ext}", "");
+    out = out.trim().trim_end_matches('.').to_string();
+    if out.is_empty() {
+        out = String::from("%(title).120s [%(id)s]");
+    }
+    if !out.ends_with(".%(ext)s") {
+        out.push_str(".%(ext)s");
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DomainRule {
+    pub domain: String,
+    pub subfolder: Option<String>,
+    pub preset: Option<String>,
+}
+
+pub fn match_domain_rule<'a>(rules: &'a [DomainRule], site_host: &str) -> Option<&'a DomainRule> {
+    let host = site_host
+        .trim()
+        .to_ascii_lowercase()
+        .trim_start_matches("www.")
+        .to_string();
+    if host.is_empty() {
+        return None;
+    }
+    rules.iter().find(|r| {
+        let dom = r
+            .domain
+            .trim()
+            .to_ascii_lowercase()
+            .trim_start_matches("www.")
+            .to_string();
+        !dom.is_empty() && (host == dom || host.ends_with(&format!(".{dom}")))
+    })
 }
 
 /// Resolves the OS-native Downloads directory (`~/Downloads` via XDG on Linux, KnownFolder on Windows).
@@ -217,6 +301,10 @@ pub fn resolve_output_dir(
                 .unwrap_or("direct");
             let safe_site = truncate_utf8_safe(&sanitize_filename(site), 64, 96);
             base_dir.join(safe_site)
+        }
+        FolderOrganization::ByDate => {
+            let ym = chrono::Utc::now().format("%Y-%m").to_string();
+            base_dir.join(ym)
         }
     };
 

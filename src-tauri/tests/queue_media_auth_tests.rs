@@ -3,7 +3,6 @@ use dly_lib::db::{AppSettings, Database};
 use dly_lib::engine::EngineTier;
 use dly_lib::media::{convert_media_file, generate_thumbnail, probe_media_info, ConversionTarget};
 use dly_lib::paths::MediaKind;
-use dly_lib::process::{configure_background_command, kill_process_tree};
 use dly_lib::queue::{EnqueueRequest, JobEvent, QueueManager};
 use dly_lib::updater::BinaryUsageTracker;
 use image::{ImageBuffer, Rgba};

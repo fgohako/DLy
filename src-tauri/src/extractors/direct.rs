@@ -14,9 +14,11 @@ use reqwest::header::{
 use reqwest::StatusCode;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::watch;
+use tokio::sync::{watch, Mutex};
 
 #[derive(Debug, Clone)]
 pub struct DirectProbe {
@@ -39,6 +41,44 @@ pub struct DirectDownloadRequest {
     pub cookie_header: Option<String>,
     pub resume: bool,
     pub target_override: Option<PathBuf>,
+    pub connections: usize,
+    pub speed_limit_bps: Option<u64>,
+    pub min_segment_bytes: Option<u64>,
+}
+
+const DEFAULT_MIN_SEGMENT_BYTES: u64 = 512 * 1024;
+
+struct RateLimiter {
+    limit_bps: u64,
+    next_allowed: Mutex<Instant>,
+}
+
+impl RateLimiter {
+    fn new(limit_bps: u64) -> Self {
+        Self {
+            limit_bps: limit_bps.max(1),
+            next_allowed: Mutex::new(Instant::now()),
+        }
+    }
+
+    async fn consume(&self, bytes: usize) {
+        if bytes == 0 || self.limit_bps == 0 {
+            return;
+        }
+        let duration = Duration::from_secs_f64(bytes as f64 / self.limit_bps as f64);
+        let sleep_until = {
+            let mut next = self.next_allowed.lock().await;
+            let now = Instant::now();
+            let start = if *next > now { *next } else { now };
+            let target = start + duration;
+            *next = target;
+            target
+        };
+        let now = Instant::now();
+        if sleep_until > now {
+            tokio::time::sleep(sleep_until - now).await;
+        }
+    }
 }
 
 fn apply_headers(
@@ -273,6 +313,13 @@ pub fn probe_to_inspect_result(
             headers: headers.clone(),
         }],
         warnings: Vec::new(),
+        chapters: Vec::new(),
+        subtitles: Vec::new(),
+        uploader: None,
+        upload_date: None,
+        description: None,
+        is_playlist_url: false,
+        auth_required_hint: false,
     }
 }
 
@@ -322,6 +369,74 @@ where
     } else {
         0
     };
+
+    let connections = req.connections.clamp(1, 16);
+    let min_seg = req.min_segment_bytes.unwrap_or(DEFAULT_MIN_SEGMENT_BYTES);
+    let limiter = req
+        .speed_limit_bps
+        .filter(|&b| b > 0)
+        .map(|b| Arc::new(RateLimiter::new(b)));
+
+    // Multi-segment concurrent HTTP Range download for fresh video/audio (or explicitly requested) downloads.
+    let should_try_segmented =
+        connections > 1
+            && existing_bytes == 0
+            && (matches!(req.media_kind, MediaKind::Video | MediaKind::Audio)
+                || req.min_segment_bytes.is_some());
+    if should_try_segmented {
+        let probe_auth = RequestAuth {
+            cookie_header: req.cookie_header.clone(),
+            ..Default::default()
+        };
+        if let Ok(Some(probe)) = probe_direct_media(client, &req.url, &req.headers, &probe_auth).await {
+            if probe.accepts_ranges {
+                if let Some(total) = probe.content_length.filter(|&t| t >= min_seg) {
+                    match download_direct_segmented(
+                        client,
+                        &req,
+                        &final_path,
+                        &part_path,
+                        total,
+                        connections,
+                        limiter.clone(),
+                        cancel_rx.clone(),
+                        &on_progress,
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            let resolved_final = if req.target_override.is_none() && final_path.exists() {
+                                unique_output_path(&req.output_dir, &clamped_stem, clamped_ext.as_deref())
+                            } else {
+                                final_path
+                            };
+                            tokio::fs::rename(&part_path, &resolved_final).await?;
+                            on_progress(ProgressUpdate {
+                                percent: 100.0,
+                                speed: None,
+                                eta: Some("00:00".to_string()),
+                                bytes_downloaded: total,
+                                bytes_total: Some(total),
+                                stage: Some("completed".to_string()),
+                            });
+                            return Ok(DownloadOutcome {
+                                output_path: resolved_final,
+                                file_size: total,
+                                media_kind: req.media_kind,
+                                ext: clamped_ext,
+                                title: clamped_stem,
+                            });
+                        }
+                        Err(DlyError::Cancelled) => return Err(DlyError::Cancelled),
+                        Err(_) => {
+                            // Fall back seamlessly to single-stream download.
+                            cleanup_segment_files(&part_path, connections).await;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let mut builder = apply_headers(
         client.get(req.url.clone()),
@@ -399,6 +514,9 @@ where
         }
 
         let chunk = chunk_res?;
+        if let Some(rl) = &limiter {
+            rl.consume(chunk.len()).await;
+        }
         file.write_all(&chunk).await?;
         downloaded = downloaded.saturating_add(chunk.len() as u64);
 
@@ -459,4 +577,144 @@ where
         ext: clamped_ext,
         title: clamped_stem,
     })
+}
+
+fn segment_path(part_path: &Path, idx: usize) -> PathBuf {
+    let mut os = part_path.as_os_str().to_os_string();
+    os.push(format!(".seg{idx:02}"));
+    PathBuf::from(os)
+}
+
+async fn cleanup_segment_files(part_path: &Path, count: usize) {
+    for idx in 0..count {
+        let _ = tokio::fs::remove_file(segment_path(part_path, idx)).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_direct_segmented<F>(
+    client: &reqwest::Client,
+    req: &DirectDownloadRequest,
+    _final_path: &Path,
+    part_path: &Path,
+    total_bytes: u64,
+    connections: usize,
+    limiter: Option<Arc<RateLimiter>>,
+    cancel_rx: watch::Receiver<bool>,
+    on_progress: &F,
+) -> DlyResult<()>
+where
+    F: Fn(ProgressUpdate) + Send + Sync,
+{
+    let n = connections.min(total_bytes.max(1) as usize).max(1);
+    let chunk_size = total_bytes.div_ceil(n as u64);
+    let downloaded = Arc::new(AtomicU64::new(0));
+    let started = Instant::now();
+
+    let mut handles = Vec::with_capacity(n);
+    for idx in 0..n {
+        let start = idx as u64 * chunk_size;
+        if start >= total_bytes {
+            break;
+        }
+        let end = (start + chunk_size - 1).min(total_bytes - 1);
+        let seg_file_path = segment_path(part_path, idx);
+        let c = client.clone();
+        let url = req.url.clone();
+        let headers = req.headers.clone();
+        let cookie = req.cookie_header.clone();
+        let dl = Arc::clone(&downloaded);
+        let rl = limiter.clone();
+        let cancel = cancel_rx.clone();
+
+        handles.push(tokio::spawn(async move {
+            if *cancel.borrow() {
+                return Err(DlyError::Cancelled);
+            }
+            let builder = apply_headers(
+                c.get(url).header(RANGE, format!("bytes={start}-{end}")),
+                &headers,
+                cookie.as_deref(),
+            );
+            let resp = builder.send().await?;
+            if resp.status() != StatusCode::PARTIAL_CONTENT {
+                return Err(DlyError::Extraction(format!(
+                    "server rejected Range request with status {}",
+                    resp.status()
+                )));
+            }
+            let mut file = tokio::fs::File::create(&seg_file_path).await?;
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk_res) = stream.next().await {
+                if *cancel.borrow() {
+                    drop(file);
+                    return Err(DlyError::Cancelled);
+                }
+                let chunk = chunk_res?;
+                if let Some(limiter) = &rl {
+                    limiter.consume(chunk.len()).await;
+                }
+                file.write_all(&chunk).await?;
+                dl.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            }
+            file.flush().await?;
+            Ok::<PathBuf, DlyError>(seg_file_path)
+        }));
+    }
+
+    let seg_count = handles.len();
+    let mut last_emit = Instant::now() - Duration::from_millis(200);
+    let mut finished_paths = Vec::with_capacity(seg_count);
+
+    for handle in handles {
+        while !handle.is_finished() {
+            if *cancel_rx.borrow() {
+                cleanup_segment_files(part_path, seg_count).await;
+                return Err(DlyError::Cancelled);
+            }
+            if last_emit.elapsed() >= Duration::from_millis(100) {
+                last_emit = Instant::now();
+                let cur = downloaded.load(Ordering::Relaxed);
+                let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                let bps = cur as f64 / elapsed;
+                let pct = ((cur as f64 / total_bytes as f64) * 100.0).min(100.0);
+                let eta = if bps > 1.0 && total_bytes > cur {
+                    Some(format_eta(((total_bytes - cur) as f64 / bps) as u64))
+                } else {
+                    None
+                };
+                on_progress(ProgressUpdate {
+                    percent: pct,
+                    speed: Some(format_speed(bps)),
+                    eta,
+                    bytes_downloaded: cur,
+                    bytes_total: Some(total_bytes),
+                    stage: Some("downloading".to_string()),
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        match handle.await {
+            Ok(Ok(path)) => finished_paths.push(path),
+            Ok(Err(err)) => {
+                cleanup_segment_files(part_path, seg_count).await;
+                return Err(err);
+            }
+            Err(join_err) => {
+                cleanup_segment_files(part_path, seg_count).await;
+                return Err(DlyError::Extraction(format!("segment worker failed: {join_err}")));
+            }
+        }
+    }
+
+    // Concatenate segments in order into `part_path`.
+    let mut out = tokio::fs::File::create(part_path).await?;
+    for seg_path in &finished_paths {
+        let mut src = tokio::fs::File::open(seg_path).await?;
+        tokio::io::copy(&mut src, &mut out).await?;
+    }
+    out.flush().await?;
+    drop(out);
+    cleanup_segment_files(part_path, seg_count).await;
+    Ok(())
 }

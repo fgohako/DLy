@@ -1,11 +1,13 @@
 use crate::engine::{
-    classify_error_text, extract_site_host, parse_progress_line, sanitize_request_headers,
-    EngineTier, FormatOption, InspectItem, InspectResult, ProgressUpdate, RequestAuth,
+    classify_error_text, extract_site_host, is_auth_required_error, is_playlist_like_url,
+    is_single_watch_url, is_transient_stream_403, parse_progress_line, sanitize_request_headers,
+    ChapterInfo, EngineTier, FormatOption, InspectItem, InspectResult, ProgressUpdate,
+    RequestAuth, SubtitleTrack,
 };
 use crate::error::{DlyError, DlyResult};
-use crate::paths::{sanitize_extension, MediaKind};
+use crate::paths::{sanitize_extension, to_ytdlp_output_template, unique_output_path, MediaKind};
 use crate::process::{configure_background_command, kill_process_tree};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -13,6 +15,25 @@ use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YtDlpDownloadOptions {
+    pub format_id: Option<String>,
+    pub filename_template: Option<String>,
+    pub resume: bool,
+    pub single_video_only: bool,
+    pub clip_start: Option<String>,
+    pub clip_end: Option<String>,
+    pub sponsorblock_remove: Option<String>,
+    pub split_chapters: bool,
+    pub subtitle_langs: Option<String>,
+    pub embed_subs: bool,
+    pub embed_metadata: bool,
+    pub embed_thumbnail: bool,
+    pub limit_rate: Option<String>,
+    pub job_tag: Option<String>,
+}
 
 #[derive(Debug, Clone)]
 pub struct JsRuntimeSpec {
@@ -62,6 +83,23 @@ struct YtDlpRawRoot {
     formats: Vec<YtDlpRawFormat>,
     #[serde(default)]
     entries: Vec<Option<YtDlpRawRoot>>,
+    uploader: Option<String>,
+    channel: Option<String>,
+    upload_date: Option<String>,
+    description: Option<String>,
+    #[serde(default)]
+    chapters: Vec<YtDlpRawChapter>,
+    #[serde(default)]
+    subtitles: HashMap<String, serde_json::Value>,
+    #[serde(default)]
+    automatic_captions: HashMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct YtDlpRawChapter {
+    title: Option<String>,
+    start_time: Option<f64>,
+    end_time: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -271,10 +309,69 @@ pub fn parse_ytdlp_json(raw: &str, source_url: &str) -> DlyResult<InspectResult>
             formats: Vec::new(),
             items,
             warnings: Vec::new(),
+            chapters: Vec::new(),
+            subtitles: Vec::new(),
+            uploader: root.uploader.or(root.channel),
+            upload_date: root.upload_date,
+            description: root.description.map(|d| d.chars().take(600).collect()),
+            is_playlist_url: true,
+            auth_required_hint: false,
         });
     }
 
     let formats = build_format_options(&root.formats);
+    let chapters: Vec<ChapterInfo> = root
+        .chapters
+        .into_iter()
+        .filter_map(|c| {
+            let start = c.start_time?;
+            let end = c.end_time.unwrap_or(start);
+            Some(ChapterInfo {
+                title: c.title.unwrap_or_else(|| String::from("Chapter")),
+                start_time: start,
+                end_time: end,
+            })
+        })
+        .collect();
+
+    let mut subtitles: Vec<SubtitleTrack> = Vec::new();
+    let mut seen_langs = HashSet::new();
+    let mut sub_keys: Vec<String> = root.subtitles.keys().cloned().collect();
+    sub_keys.sort();
+    for lang in sub_keys {
+        if lang == "live_chat" {
+            continue;
+        }
+        if seen_langs.insert(lang.clone()) {
+            let name = root
+                .subtitles
+                .get(&lang)
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|obj| obj.get("name"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            subtitles.push(SubtitleTrack {
+                lang,
+                name,
+                is_auto: false,
+            });
+        }
+    }
+    let mut auto_keys: Vec<String> = root.automatic_captions.keys().cloned().collect();
+    auto_keys.sort();
+    for lang in auto_keys {
+        if lang == "live_chat" {
+            continue;
+        }
+        if seen_langs.insert(lang.clone()) {
+            subtitles.push(SubtitleTrack {
+                lang,
+                name: None,
+                is_auto: true,
+            });
+        }
+    }
     let ext = root.ext.as_deref().and_then(sanitize_extension);
     let item_url = root
         .webpage_url
@@ -316,6 +413,13 @@ pub fn parse_ytdlp_json(raw: &str, source_url: &str) -> DlyResult<InspectResult>
         formats,
         items: vec![item],
         warnings: Vec::new(),
+        chapters,
+        subtitles,
+        uploader: root.uploader.or(root.channel),
+        upload_date: root.upload_date,
+        description: root.description.map(|d| d.chars().take(600).collect()),
+        is_playlist_url: is_playlist_like_url(source_url),
+        auth_required_hint: false,
     })
 }
 
@@ -336,7 +440,8 @@ pub fn build_common_args(
 
     if let Some(rt) = js_runtime {
         args.push(String::from("--js-runtimes"));
-        args.push(format!("{}:{}", rt.kind, rt.path.to_string_lossy()));
+        let path_str = rt.path.to_string_lossy().replace('\\', "/");
+        args.push(format!("{}:{path_str}", rt.kind));
     }
 
     if let Some(cookie_file) = &auth.cookie_file {
@@ -360,6 +465,7 @@ pub fn build_common_args(
     args
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_inspect_ytdlp_once(
     ytdlp_path: &Path,
     ffmpeg_path: Option<&Path>,
@@ -368,10 +474,24 @@ async fn run_inspect_ytdlp_once(
     headers: &HashMap<String, String>,
     auth: &RequestAuth,
     timeout_secs: u64,
+    single_video_only: Option<bool>,
+    extra_extractor_args: Option<&str>,
 ) -> Result<InspectResult, (Option<String>, DlyError)> {
     let mut cmd = Command::new(ytdlp_path);
-    cmd.args(build_common_args(ffmpeg_path, js_runtime, headers, auth))
-        .args(["-J", "--flat-playlist", "--", url])
+    cmd.args(build_common_args(ffmpeg_path, js_runtime, headers, auth));
+    if let Some(ext_args) = extra_extractor_args {
+        cmd.args(["--extractor-args", ext_args]);
+    }
+    let treat_as_single = single_video_only.unwrap_or_else(|| is_single_watch_url(url));
+    cmd.arg("-J");
+    if treat_as_single {
+        cmd.arg("--no-playlist");
+    } else if is_playlist_like_url(url) {
+        cmd.arg("--flat-playlist");
+    } else {
+        cmd.arg("--no-playlist");
+    }
+    cmd.args(["--", url])
         .env("PYTHONUTF8", "1")
         .env("PYTHONIOENCODING", "utf-8")
         .stdin(Stdio::null())
@@ -400,6 +520,7 @@ async fn run_inspect_ytdlp_once(
     parse_ytdlp_json(&stdout, url).map_err(|e| (None, e))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn inspect_ytdlp(
     ytdlp_path: &Path,
     ffmpeg_path: Option<&Path>,
@@ -409,7 +530,7 @@ pub async fn inspect_ytdlp(
     auth: &RequestAuth,
     timeout_secs: u64,
 ) -> DlyResult<InspectResult> {
-    match run_inspect_ytdlp_once(
+    inspect_ytdlp_with_mode(
         ytdlp_path,
         ffmpeg_path,
         js_runtime,
@@ -417,14 +538,49 @@ pub async fn inspect_ytdlp(
         headers,
         auth,
         timeout_secs,
+        None,
     )
     .await
-    {
-        Ok(res) => Ok(res),
-        Err((Some(stderr), _err))
-            if js_runtime.is_some() && is_unsupported_js_runtimes_error(&stderr) =>
-        {
-            run_inspect_ytdlp_once(
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn inspect_ytdlp_with_mode(
+    ytdlp_path: &Path,
+    ffmpeg_path: Option<&Path>,
+    js_runtime: Option<&JsRuntimeSpec>,
+    url: &str,
+    headers: &HashMap<String, String>,
+    auth: &RequestAuth,
+    timeout_secs: u64,
+    single_video_only: Option<bool>,
+) -> DlyResult<InspectResult> {
+    let first = run_inspect_ytdlp_once(
+        ytdlp_path,
+        ffmpeg_path,
+        js_runtime,
+        url,
+        headers,
+        auth,
+        timeout_secs,
+        single_video_only,
+        None,
+    )
+    .await;
+
+    let (first_stderr, first_err) = match first {
+        Ok(res) => return Ok(res),
+        Err(pair) => pair,
+    };
+
+    let mut active_rt = js_runtime;
+    let mut last_stderr = first_stderr;
+    let mut last_err = first_err;
+
+    // Fallback (b): older yt-dlp without --js-runtimes support
+    if let Some(ref stderr) = last_stderr {
+        if active_rt.is_some() && is_unsupported_js_runtimes_error(stderr) {
+            active_rt = None;
+            match run_inspect_ytdlp_once(
                 ytdlp_path,
                 ffmpeg_path,
                 None,
@@ -432,32 +588,68 @@ pub async fn inspect_ytdlp(
                 headers,
                 auth,
                 timeout_secs,
+                single_video_only,
+                None,
             )
             .await
-            .map_err(|(_, retry_err)| retry_err)
+            {
+                Ok(res) => return Ok(res),
+                Err((s, e)) => {
+                    last_stderr = s;
+                    last_err = e;
+                }
+            }
         }
-        Err((_, err)) => Err(err),
     }
+
+    // Fallback (c): YouTube player_client fallback on HTTP 403 / SABR / challenge errors
+    if let Some(ref stderr) = last_stderr {
+        if (url.contains("youtube.com") || url.contains("youtu.be"))
+            && is_transient_stream_403(stderr)
+            && !is_auth_required_error(stderr)
+        {
+            match run_inspect_ytdlp_once(
+                ytdlp_path,
+                ffmpeg_path,
+                active_rt,
+                url,
+                headers,
+                auth,
+                timeout_secs,
+                single_video_only,
+                Some("youtube:player_client=default,mweb"),
+            )
+            .await
+            {
+                Ok(res) => return Ok(res),
+                Err((_, e)) => return Err(e),
+            }
+        }
+    }
+
+    Err(last_err)
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_download_ytdlp_once<P, C>(
+async fn run_download_ytdlp_once<P, C, L>(
     ytdlp_path: &Path,
     ffmpeg_path: Option<&Path>,
     js_runtime: Option<&JsRuntimeSpec>,
     url: &str,
     output_dir: &Path,
-    format_id: Option<&str>,
-    filename_template: Option<&str>,
+    opts: &YtDlpDownloadOptions,
     headers: &HashMap<String, String>,
     auth: &RequestAuth,
+    extra_extractor_args: Option<&str>,
     on_pid: &mut P,
     on_progress: &C,
+    on_log: &L,
     mut cancel_rx: watch::Receiver<bool>,
-) -> Result<PathBuf, (Option<String>, DlyError)>
+) -> Result<Vec<PathBuf>, (Option<String>, DlyError)>
 where
     P: FnMut(u32) + Send,
     C: Fn(ProgressUpdate) + Send + Sync,
+    L: Fn(String) + Send + Sync,
 {
     if *cancel_rx.borrow() {
         return Err((None, DlyError::Cancelled));
@@ -467,25 +659,108 @@ where
         .await
         .map_err(|e| (None, DlyError::Io(e)))?;
 
+    let stage_name = opts
+        .job_tag
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| format!(".dly-stage-{}", s.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect::<String>()))
+        .unwrap_or_else(|| format!(".dly-stage-{}", uuid::Uuid::new_v4()));
+    let stage_dir = output_dir.join(stage_name);
+    tokio::fs::create_dir_all(&stage_dir)
+        .await
+        .map_err(|e| (None, DlyError::Io(e)))?;
+
+    let out_tmpl = opts
+        .filename_template
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(to_ytdlp_output_template)
+        .unwrap_or_else(|| String::from("%(title).120s [%(id)s].%(ext)s"));
+
     let mut args = build_common_args(ffmpeg_path, js_runtime, headers, auth);
+    if let Some(ext_args) = extra_extractor_args {
+        args.push(String::from("--extractor-args"));
+        args.push(ext_args.to_string());
+    }
     args.extend([
         String::from("--no-simulate"),
         String::from("--progress"),
         String::from("--progress-template"),
-        String::from("dly:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s"),
+        String::from("dly:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes,progress.total_bytes_estimate)s"),
+        String::from("--print"),
+        String::from("before_dl:dly-pre:%(filepath)s"),
         String::from("--print"),
         String::from("after_move:dly-out:%(filepath)s"),
         String::from("-P"),
-        output_dir.to_string_lossy().into_owned(),
+        stage_dir.to_string_lossy().into_owned(),
         String::from("-o"),
-        filename_template
-            .unwrap_or("%(title).120s [%(id)s].%(ext)s")
-            .to_string(),
+        out_tmpl,
         String::from("--windows-filenames"),
-        String::from("--no-overwrites"),
     ]);
 
-    if let Some(fmt) = format_id.map(str::trim).filter(|s| !s.is_empty()) {
+    if opts.single_video_only || is_single_watch_url(url) {
+        args.push(String::from("--no-playlist"));
+    }
+    if opts.resume {
+        args.push(String::from("--continue"));
+    }
+    if let Some(rate) = opts.limit_rate.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        args.push(String::from("--limit-rate"));
+        args.push(rate.to_string());
+    }
+    if let (Some(start), Some(end)) = (
+        opts.clip_start.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        opts.clip_end.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        args.push(String::from("--download-sections"));
+        args.push(format!("*{start}-{end}"));
+        if ffmpeg_path.is_some() {
+            args.push(String::from("--force-keyframes-at-cuts"));
+        }
+    }
+    if let Some(sb) = opts
+        .sponsorblock_remove
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push(String::from("--sponsorblock-remove"));
+        args.push(sb.to_string());
+    }
+    if opts.split_chapters {
+        args.push(String::from("--split-chapters"));
+    }
+    if let Some(langs) = opts
+        .subtitle_langs
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.extend([
+            String::from("--write-subs"),
+            String::from("--write-auto-subs"),
+            String::from("--sub-langs"),
+            langs.to_string(),
+            String::from("--convert-subs"),
+            String::from("srt"),
+        ]);
+        if opts.embed_subs {
+            args.push(String::from("--embed-subs"));
+        }
+    }
+    if opts.embed_metadata && ffmpeg_path.is_some() {
+        args.push(String::from("--embed-metadata"));
+    }
+    if opts.embed_thumbnail && ffmpeg_path.is_some() {
+        args.push(String::from("--embed-thumbnail"));
+    }
+
+    if let Some(fmt) = opts
+        .format_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         args.push(String::from("-f"));
         args.push(fmt.to_string());
     } else {
@@ -519,12 +794,14 @@ where
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
+    let (err_tx, mut err_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let stderr_handle = tokio::spawn(async move {
         let mut collected = String::new();
         if let Some(err_stream) = stderr {
             let mut reader = BufReader::new(err_stream);
             let mut buf = Vec::new();
             while let Ok(Some(line)) = read_lossy_line(&mut reader, &mut buf).await {
+                let _ = err_tx.send(line.clone());
                 if collected.len() < 4096 {
                     collected.push_str(&line);
                     collected.push('\n');
@@ -534,11 +811,15 @@ where
         collected
     });
 
-    let mut printed_path: Option<PathBuf> = None;
+    let mut printed_paths: Vec<PathBuf> = Vec::new();
+    let mut pre_paths: Vec<PathBuf> = Vec::new();
     let mut stdout_reader = stdout.map(BufReader::new);
     let mut stdout_buf = Vec::new();
 
     loop {
+        while let Ok(err_line) = err_rx.try_recv() {
+            on_log(format!("[stderr] {err_line}"));
+        }
         if *cancel_rx.borrow() {
             if let Some(pid) = child_pid {
                 kill_process_tree(pid).await;
@@ -569,18 +850,25 @@ where
                     Some(line) => {
                         if let Some(raw_out) = line.trim().strip_prefix("dly-out:") {
                             let path = PathBuf::from(raw_out.trim());
-                            if !path.as_os_str().is_empty() {
-                                printed_path = Some(path);
+                            if !path.as_os_str().is_empty() && !printed_paths.contains(&path) {
+                                printed_paths.push(path);
+                            }
+                        } else if let Some(raw_pre) = line.trim().strip_prefix("dly-pre:") {
+                            let path = PathBuf::from(raw_pre.trim());
+                            if !path.as_os_str().is_empty() && !pre_paths.contains(&path) {
+                                pre_paths.push(path);
                             }
                         } else if let Some(tick) = parse_progress_line(&line) {
                             on_progress(ProgressUpdate {
                                 percent: tick.percent.clamp(0.0, 100.0),
                                 speed: tick.speed,
                                 eta: tick.eta,
-                                bytes_downloaded: 0,
-                                bytes_total: None,
+                                bytes_downloaded: tick.bytes_downloaded.unwrap_or(0),
+                                bytes_total: tick.bytes_total,
                                 stage: Some(String::from("downloading")),
                             });
+                        } else if !line.trim().is_empty() {
+                            on_log(line);
                         }
                     }
                     None => break,
@@ -591,25 +879,70 @@ where
 
     let status = child.wait().await.map_err(|e| (None, DlyError::Io(e)))?;
     let stderr_text = stderr_handle.await.unwrap_or_default();
+    while let Ok(err_line) = err_rx.try_recv() {
+        on_log(format!("[stderr] {err_line}"));
+    }
 
     if !status.success() {
         let err = classify_error_text(&stderr_text, url);
         return Err((Some(stderr_text), err));
     }
 
-    if let Some(path) = printed_path.filter(|p| p.is_file()) {
-        return Ok(path);
+    let mut stage_files: Vec<PathBuf> = printed_paths
+        .into_iter()
+        .chain(pre_paths)
+        .filter(|p| p.is_file())
+        .collect();
+    if stage_files.is_empty() {
+        stage_files = collect_stage_files(&stage_dir);
+    } else {
+        // Also capture any extra split-chapter or sidecar files in the isolated stage dir.
+        for extra in collect_stage_files(&stage_dir) {
+            if !stage_files.contains(&extra) {
+                stage_files.push(extra);
+            }
+        }
     }
 
-    find_newest_file(output_dir).ok_or_else(|| {
-        (
+    if stage_files.is_empty() {
+        let _ = tokio::fs::remove_dir_all(&stage_dir).await;
+        return Err((
             Some(stderr_text),
             DlyError::Extraction(format!(
                 "yt-dlp exited successfully but no file found in {}",
-                output_dir.display()
+                stage_dir.display()
             )),
-        )
-    })
+        ));
+    }
+
+    let mut final_paths = Vec::new();
+    let mut sidecar_paths = Vec::new();
+    for src in stage_files {
+        let ext = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        let is_sidecar = matches!(ext.as_deref(), Some("srt" | "vtt" | "ass" | "lrc"));
+        let stem = src
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("download");
+        let dest = unique_output_path(output_dir, stem, ext.as_deref());
+        if tokio::fs::rename(&src, &dest).await.is_ok() {
+            if is_sidecar {
+                sidecar_paths.push(dest);
+            } else {
+                final_paths.push(dest);
+            }
+        }
+    }
+    let _ = tokio::fs::remove_dir_all(&stage_dir).await;
+
+    if final_paths.is_empty() {
+        final_paths = sidecar_paths;
+    }
+
+    Ok(final_paths)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -623,7 +956,7 @@ pub async fn download_ytdlp<P, C>(
     filename_template: Option<&str>,
     headers: &HashMap<String, String>,
     auth: &RequestAuth,
-    mut on_pid: P,
+    on_pid: P,
     on_progress: C,
     cancel_rx: watch::Receiver<bool>,
 ) -> DlyResult<PathBuf>
@@ -631,65 +964,156 @@ where
     P: FnMut(u32) + Send,
     C: Fn(ProgressUpdate) + Send + Sync,
 {
-    match run_download_ytdlp_once(
+    let opts = YtDlpDownloadOptions {
+        format_id: format_id.map(str::to_string),
+        filename_template: filename_template.map(str::to_string),
+        ..Default::default()
+    };
+    let paths = download_ytdlp_multi(
         ytdlp_path,
         ffmpeg_path,
         js_runtime,
         url,
         output_dir,
-        format_id,
-        filename_template,
+        &opts,
         headers,
         auth,
+        on_pid,
+        on_progress,
+        |_| {},
+        cancel_rx,
+    )
+    .await?;
+    paths
+        .into_iter()
+        .next()
+        .ok_or_else(|| DlyError::Extraction(format!("yt-dlp produced no output for {url}")))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn download_ytdlp_multi<P, C, L>(
+    ytdlp_path: &Path,
+    ffmpeg_path: Option<&Path>,
+    js_runtime: Option<&JsRuntimeSpec>,
+    url: &str,
+    output_dir: &Path,
+    opts: &YtDlpDownloadOptions,
+    headers: &HashMap<String, String>,
+    auth: &RequestAuth,
+    mut on_pid: P,
+    on_progress: C,
+    on_log: L,
+    cancel_rx: watch::Receiver<bool>,
+) -> DlyResult<Vec<PathBuf>>
+where
+    P: FnMut(u32) + Send,
+    C: Fn(ProgressUpdate) + Send + Sync,
+    L: Fn(String) + Send + Sync,
+{
+    let first = run_download_ytdlp_once(
+        ytdlp_path,
+        ffmpeg_path,
+        js_runtime,
+        url,
+        output_dir,
+        opts,
+        headers,
+        auth,
+        None,
         &mut on_pid,
         &on_progress,
+        &on_log,
         cancel_rx.clone(),
     )
-    .await
-    {
-        Ok(path) => Ok(path),
-        Err((Some(stderr), _err))
-            if js_runtime.is_some() && is_unsupported_js_runtimes_error(&stderr) =>
-        {
-            run_download_ytdlp_once(
+    .await;
+
+    let (first_stderr, first_err) = match first {
+        Ok(paths) => return Ok(paths),
+        Err(pair) => pair,
+    };
+
+    let mut active_rt = js_runtime;
+    let mut last_stderr = first_stderr;
+    let mut last_err = first_err;
+
+    if let Some(ref stderr) = last_stderr {
+        if active_rt.is_some() && is_unsupported_js_runtimes_error(stderr) {
+            on_log("[dly] retrying without --js-runtimes for older yt-dlp".to_string());
+            active_rt = None;
+            match run_download_ytdlp_once(
                 ytdlp_path,
                 ffmpeg_path,
                 None,
                 url,
                 output_dir,
-                format_id,
-                filename_template,
+                opts,
                 headers,
                 auth,
+                None,
                 &mut on_pid,
                 &on_progress,
+                &on_log,
+                cancel_rx.clone(),
+            )
+            .await
+            {
+                Ok(paths) => return Ok(paths),
+                Err((s, e)) => {
+                    last_stderr = s;
+                    last_err = e;
+                }
+            }
+        }
+    }
+
+    if let Some(ref stderr) = last_stderr {
+        if (url.contains("youtube.com") || url.contains("youtu.be"))
+            && is_transient_stream_403(stderr)
+            && !is_auth_required_error(stderr)
+        {
+            on_log("[dly] retrying with YouTube fallback player client (default,mweb)".to_string());
+            return run_download_ytdlp_once(
+                ytdlp_path,
+                ffmpeg_path,
+                active_rt,
+                url,
+                output_dir,
+                opts,
+                headers,
+                auth,
+                Some("youtube:player_client=default,mweb"),
+                &mut on_pid,
+                &on_progress,
+                &on_log,
                 cancel_rx,
             )
             .await
-            .map_err(|(_, retry_err)| retry_err)
+            .map_err(|(_, retry_err)| retry_err);
         }
-        Err((_, err)) => Err(err),
     }
+
+    Err(last_err)
 }
 
-fn find_newest_file(dir: &Path) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+fn collect_stage_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if !path.is_file() {
             continue;
         }
-        if path.extension().and_then(|e| e.to_str()) == Some("part") {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        if matches!(ext.as_deref(), Some("part" | "ytdl" | "temp")) {
             continue;
         }
-        if let Ok(meta) = entry.metadata() {
-            if let Ok(mtime) = meta.modified() {
-                if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
-                    best = Some((mtime, path));
-                }
-            }
-        }
+        files.push(path);
     }
-    best.map(|(_, p)| p)
+    files.sort();
+    files
 }

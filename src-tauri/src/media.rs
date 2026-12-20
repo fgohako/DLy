@@ -19,9 +19,14 @@ pub enum ConversionTarget {
     Native,
     Gif,
     Mp4,
+    Mp4H264,
+    Mkv,
+    Webm,
     Mp3,
     M4a,
     Opus,
+    Flac,
+    Wav,
     Png,
     Jpg,
 }
@@ -36,9 +41,14 @@ impl ConversionTarget {
         {
             "gif" => Self::Gif,
             "mp4" => Self::Mp4,
+            "mp4_h264" | "mp4h264" | "h264" => Self::Mp4H264,
+            "mkv" => Self::Mkv,
+            "webm" => Self::Webm,
             "mp3" => Self::Mp3,
             "m4a" => Self::M4a,
             "opus" => Self::Opus,
+            "flac" => Self::Flac,
+            "wav" => Self::Wav,
             "png" => Self::Png,
             "jpg" | "jpeg" => Self::Jpg,
             _ => Self::Native,
@@ -50,24 +60,32 @@ impl ConversionTarget {
             Self::Native => None,
             Self::Gif => Some("gif"),
             Self::Mp4 => Some("mp4"),
+            Self::Mp4H264 => Some("mp4H264"),
+            Self::Mkv => Some("mkv"),
+            Self::Webm => Some("webm"),
             Self::Mp3 => Some("mp3"),
             Self::M4a => Some("m4a"),
             Self::Opus => Some("opus"),
+            Self::Flac => Some("flac"),
+            Self::Wav => Some("wav"),
             Self::Png => Some("png"),
             Self::Jpg => Some("jpg"),
         }
     }
 
     pub fn target_ext(&self) -> Option<&'static str> {
-        self.as_str()
+        match self {
+            Self::Mp4H264 => Some("mp4"),
+            other => other.as_str(),
+        }
     }
 
     pub fn output_media_kind(&self, original: MediaKind) -> MediaKind {
         match self {
             Self::Native => original,
             Self::Gif => MediaKind::Gif,
-            Self::Mp4 => MediaKind::Video,
-            Self::Mp3 | Self::M4a | Self::Opus => MediaKind::Audio,
+            Self::Mp4 | Self::Mp4H264 | Self::Mkv | Self::Webm => MediaKind::Video,
+            Self::Mp3 | Self::M4a | Self::Opus | Self::Flac | Self::Wav => MediaKind::Audio,
             Self::Png | Self::Jpg => MediaKind::Image,
         }
     }
@@ -92,9 +110,14 @@ fn same_target_extension(input_path: &Path, target: ConversionTarget) -> bool {
         ConversionTarget::Native => true,
         ConversionTarget::Gif => ext == "gif",
         ConversionTarget::Mp4 => ext == "mp4",
+        ConversionTarget::Mp4H264 => false,
+        ConversionTarget::Mkv => ext == "mkv",
+        ConversionTarget::Webm => ext == "webm",
         ConversionTarget::Mp3 => ext == "mp3",
         ConversionTarget::M4a => ext == "m4a",
         ConversionTarget::Opus => ext == "opus",
+        ConversionTarget::Flac => ext == "flac",
+        ConversionTarget::Wav => ext == "wav",
         ConversionTarget::Png => ext == "png",
         ConversionTarget::Jpg => ext == "jpg" || ext == "jpeg",
     }
@@ -318,7 +341,89 @@ where
                 run_ffmpeg_cancellable(&ff, &transcode_args, &mut pid_cb, &mut cancel_rx).await
             }
         }
-        ConversionTarget::Mp3 | ConversionTarget::M4a | ConversionTarget::Opus => {
+        ConversionTarget::Mp4H264 => {
+            let ff = require_ffmpeg(ffmpeg_path, "H.264 MP4 transcoding")?;
+            let transcode_args = vec![
+                String::from("-y"),
+                String::from("-i"),
+                input_path.to_string_lossy().into_owned(),
+                String::from("-c:v"),
+                String::from("libx264"),
+                String::from("-preset"),
+                String::from("veryfast"),
+                String::from("-crf"),
+                String::from("22"),
+                String::from("-pix_fmt"),
+                String::from("yuv420p"),
+                String::from("-c:a"),
+                String::from("aac"),
+                String::from("-b:a"),
+                String::from("192k"),
+                String::from("-movflags"),
+                String::from("+faststart"),
+                staged_path.to_string_lossy().into_owned(),
+            ];
+            run_ffmpeg_cancellable(&ff, &transcode_args, &mut pid_cb, &mut cancel_rx).await
+        }
+        ConversionTarget::Mkv => {
+            let ff = require_ffmpeg(ffmpeg_path, "MKV remux")?;
+            let in_str = input_path.to_string_lossy().into_owned();
+            let out_str = staged_path.to_string_lossy().into_owned();
+            let remux_args = vec![
+                String::from("-y"),
+                String::from("-i"),
+                in_str.clone(),
+                String::from("-c"),
+                String::from("copy"),
+                out_str.clone(),
+            ];
+            let remux = run_ffmpeg_cancellable(&ff, &remux_args, &mut pid_cb, &mut cancel_rx).await;
+            if remux.is_ok() || matches!(remux, Err(DlyError::Cancelled)) {
+                remux
+            } else {
+                let _ = tokio::fs::remove_file(&staged_path).await;
+                let args = vec![
+                    String::from("-y"),
+                    String::from("-i"),
+                    in_str,
+                    String::from("-c:v"),
+                    String::from("libx264"),
+                    String::from("-preset"),
+                    String::from("veryfast"),
+                    String::from("-crf"),
+                    String::from("21"),
+                    String::from("-c:a"),
+                    String::from("aac"),
+                    out_str,
+                ];
+                run_ffmpeg_cancellable(&ff, &args, &mut pid_cb, &mut cancel_rx).await
+            }
+        }
+        ConversionTarget::Webm => {
+            let ff = require_ffmpeg(ffmpeg_path, "WebM transcoding")?;
+            let args = vec![
+                String::from("-y"),
+                String::from("-i"),
+                input_path.to_string_lossy().into_owned(),
+                String::from("-c:v"),
+                String::from("libvpx-vp9"),
+                String::from("-crf"),
+                String::from("32"),
+                String::from("-b:v"),
+                String::from("0"),
+                String::from("-c:a"),
+                String::from("libopus"),
+                String::from("-b:a"),
+                String::from("128k"),
+                staged_path.to_string_lossy().into_owned(),
+            ];
+            run_ffmpeg_cancellable(&ff, &args, &mut pid_cb, &mut cancel_rx).await
+        }
+        ConversionTarget::Mp3
+        | ConversionTarget::M4a
+        | ConversionTarget::Opus
+        | ConversionTarget::Flac
+        | ConversionTarget::Wav => {
             let ff = require_ffmpeg(ffmpeg_path, "audio extraction")?;
             let in_str = input_path.to_string_lossy().into_owned();
             let out_str = staged_path.to_string_lossy().into_owned();
@@ -333,8 +438,8 @@ where
                     args.extend([
                         String::from("-c:a"),
                         String::from("libmp3lame"),
-                        String::from("-q:a"),
-                        String::from("2"),
+                        String::from("-b:a"),
+                        String::from("320k"),
                     ]);
                 }
                 ConversionTarget::M4a => {
@@ -352,6 +457,12 @@ where
                         String::from("-b:a"),
                         String::from("128k"),
                     ]);
+                }
+                ConversionTarget::Flac => {
+                    args.extend([String::from("-c:a"), String::from("flac")]);
+                }
+                ConversionTarget::Wav => {
+                    args.extend([String::from("-c:a"), String::from("pcm_s16le")]);
                 }
                 _ => unreachable!(),
             }
@@ -550,4 +661,32 @@ pub async fn generate_thumbnail(
     }
 
     Ok(None)
+}
+
+pub async fn capture_video_frame(
+    video_path: &Path,
+    timestamp_secs: f64,
+    output_path: &Path,
+    ffmpeg_path: Option<&Path>,
+) -> DlyResult<PathBuf> {
+    let ff = require_ffmpeg(ffmpeg_path, "video frame capture")?;
+    if let Some(parent) = output_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let ts = timestamp_secs.max(0.0);
+    let ts_arg = format!("{ts:.3}");
+    let args = vec![
+        String::from("-y"),
+        String::from("-ss"),
+        ts_arg,
+        String::from("-i"),
+        video_path.to_string_lossy().into_owned(),
+        String::from("-frames:v"),
+        String::from("1"),
+        output_path.to_string_lossy().into_owned(),
+    ];
+    let (_tx, mut rx) = watch::channel(false);
+    let mut no_pid: Option<fn(u32)> = None;
+    run_ffmpeg_cancellable(&ff, &args, &mut no_pid, &mut rx).await?;
+    Ok(output_path.to_path_buf())
 }

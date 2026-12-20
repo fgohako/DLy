@@ -6,7 +6,23 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Mutex;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 1;
+pub const CURRENT_SCHEMA_VERSION: i64 = 2;
+
+fn default_direct_connections() -> usize {
+    4
+}
+
+fn default_filename_template() -> String {
+    String::from("{title} [{id}]")
+}
+
+fn default_domain_rules_json() -> String {
+    String::from("[]")
+}
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,6 +41,22 @@ pub struct AppSettings {
     pub extension_allow_cookies: bool,
     pub auto_check_updates: bool,
     pub notify_on_headless_complete: bool,
+    #[serde(default)]
+    pub speed_limit_kbps: Option<u64>,
+    #[serde(default = "default_direct_connections")]
+    pub direct_connections: usize,
+    #[serde(default = "default_filename_template")]
+    pub filename_template: String,
+    #[serde(default = "default_domain_rules_json")]
+    pub domain_rules_json: String,
+    #[serde(default = "default_true")]
+    pub clipboard_monitor: bool,
+    #[serde(default = "default_true")]
+    pub default_embed_metadata: bool,
+    #[serde(default = "default_true")]
+    pub default_embed_thumbnail: bool,
+    #[serde(default)]
+    pub default_sponsorblock: Option<String>,
 }
 
 impl AppSettings {
@@ -44,6 +76,14 @@ impl AppSettings {
             extension_allow_cookies: false,
             auto_check_updates: true,
             notify_on_headless_complete: true,
+            speed_limit_kbps: None,
+            direct_connections: 4,
+            filename_template: default_filename_template(),
+            domain_rules_json: default_domain_rules_json(),
+            clipboard_monitor: true,
+            default_embed_metadata: true,
+            default_embed_thumbnail: true,
+            default_sponsorblock: None,
         }
     }
 
@@ -63,6 +103,12 @@ impl AppSettings {
             return Err(DlyError::InvalidSetting(format!(
                 "cookieMode must be 'none', 'file', or 'browser' (got '{}')",
                 self.cookie_mode
+            )));
+        }
+        if !(1..=16).contains(&self.direct_connections) {
+            return Err(DlyError::InvalidSetting(format!(
+                "directConnections must be between 1 and 16 (got {})",
+                self.direct_connections
             )));
         }
         Ok(())
@@ -121,6 +167,10 @@ pub struct JobRow {
     pub error_message: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(default)]
+    pub priority: i64,
+    #[serde(default)]
+    pub options_json: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -142,6 +192,39 @@ pub struct LibraryItemRow {
     pub thumbnail_path: Option<String>,
     pub file_missing: bool,
     pub created_at: String,
+    #[serde(default)]
+    pub is_favorite: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub collection_id: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollectionRow {
+    pub id: String,
+    pub name: String,
+    pub color: Option<String>,
+    pub item_count: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageBreakdown {
+    pub total_bytes: i64,
+    pub total_count: i64,
+    pub video_bytes: i64,
+    pub video_count: i64,
+    pub audio_bytes: i64,
+    pub audio_count: i64,
+    pub image_bytes: i64,
+    pub image_count: i64,
+    pub gif_bytes: i64,
+    pub gif_count: i64,
 }
 
 pub struct Database {
@@ -268,6 +351,38 @@ impl Database {
             )?;
             tx.commit()?;
         }
+        if version < 2 {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "
+                ALTER TABLE library_items ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE library_items ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]';
+                ALTER TABLE library_items ADD COLUMN collection_id TEXT;
+                ALTER TABLE library_items ADD COLUMN notes TEXT;
+                ALTER TABLE jobs ADD COLUMN priority INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE jobs ADD COLUMN options_json TEXT;
+
+                CREATE TABLE IF NOT EXISTS collections (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE,
+                    color TEXT,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_library_source_url
+                    ON library_items(source_url);
+                CREATE INDEX IF NOT EXISTS idx_library_favorite
+                    ON library_items(is_favorite);
+                CREATE INDEX IF NOT EXISTS idx_library_collection
+                    ON library_items(collection_id);
+                CREATE INDEX IF NOT EXISTS idx_jobs_priority
+                    ON jobs(priority DESC, created_at DESC);
+
+                PRAGMA user_version = 2;
+                ",
+            )?;
+            tx.commit()?;
+        }
         Ok(())
     }
 
@@ -289,7 +404,7 @@ impl Database {
     pub fn table_columns(&self, table: &str) -> DlyResult<Vec<String>> {
         if !matches!(
             table,
-            "settings" | "binary_state" | "gallery_groups" | "jobs" | "library_items"
+            "settings" | "binary_state" | "gallery_groups" | "jobs" | "library_items" | "collections"
         ) {
             return Err(DlyError::InvalidInput(format!("unknown table: {table}")));
         }
@@ -357,6 +472,18 @@ impl Database {
                 "extensionAllowCookies" => s.extension_allow_cookies = v == "true",
                 "autoCheckUpdates" => s.auto_check_updates = v == "true",
                 "notifyOnHeadlessComplete" => s.notify_on_headless_complete = v == "true",
+                "speedLimitKbps" => s.speed_limit_kbps = v.parse::<u64>().ok().filter(|&n| n > 0),
+                "directConnections" => {
+                    if let Ok(n) = v.parse::<usize>() {
+                        s.direct_connections = n.clamp(1, 16);
+                    }
+                }
+                "filenameTemplate" if !v.trim().is_empty() => s.filename_template = v,
+                "domainRulesJson" if !v.trim().is_empty() => s.domain_rules_json = v,
+                "clipboardMonitor" => s.clipboard_monitor = v == "true",
+                "defaultEmbedMetadata" => s.default_embed_metadata = v == "true",
+                "defaultEmbedThumbnail" => s.default_embed_thumbnail = v == "true",
+                "defaultSponsorblock" => s.default_sponsorblock = non_empty_opt(v),
                 _ => {}
             }
         }
@@ -366,7 +493,7 @@ impl Database {
     pub fn save_settings(&self, settings: &AppSettings) -> DlyResult<()> {
         settings.validate()?;
         let now = Utc::now().to_rfc3339();
-        let pairs: [(&str, String); 14] = [
+        let pairs: [(&str, String); 22] = [
             ("downloadDir", settings.download_dir.trim().to_string()),
             (
                 "folderOrganization",
@@ -410,6 +537,44 @@ impl Database {
             (
                 "notifyOnHeadlessComplete",
                 settings.notify_on_headless_complete.to_string(),
+            ),
+            (
+                "speedLimitKbps",
+                settings
+                    .speed_limit_kbps
+                    .filter(|&n| n > 0)
+                    .map(|n| n.to_string())
+                    .unwrap_or_default(),
+            ),
+            ("directConnections", settings.direct_connections.to_string()),
+            (
+                "filenameTemplate",
+                if settings.filename_template.trim().is_empty() {
+                    default_filename_template()
+                } else {
+                    settings.filename_template.trim().to_string()
+                },
+            ),
+            (
+                "domainRulesJson",
+                if settings.domain_rules_json.trim().is_empty() {
+                    default_domain_rules_json()
+                } else {
+                    settings.domain_rules_json.clone()
+                },
+            ),
+            ("clipboardMonitor", settings.clipboard_monitor.to_string()),
+            (
+                "defaultEmbedMetadata",
+                settings.default_embed_metadata.to_string(),
+            ),
+            (
+                "defaultEmbedThumbnail",
+                settings.default_embed_thumbnail.to_string(),
+            ),
+            (
+                "defaultSponsorblock",
+                opt_to_str(settings.default_sponsorblock.as_deref()),
             ),
         ];
 
@@ -507,8 +672,8 @@ impl Database {
                 id, url, title, site, media_kind, engine_tier, format_id, convert_to,
                 output_dir, output_path, gallery_group_id, headers_json, auth_mode,
                 status, percent, speed, eta, bytes_downloaded, bytes_total,
-                error_code, error_message, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23);",
+                error_code, error_message, created_at, updated_at, priority, options_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25);",
             params![
                 job.id,
                 job.url,
@@ -533,6 +698,8 @@ impl Database {
                 job.error_message,
                 job.created_at,
                 job.updated_at,
+                job.priority,
+                job.options_json,
             ],
         )?;
         Ok(())
@@ -585,7 +752,7 @@ impl Database {
                 "SELECT id, url, title, site, media_kind, engine_tier, format_id, convert_to,
                         output_dir, output_path, gallery_group_id, headers_json, auth_mode,
                         status, percent, speed, eta, bytes_downloaded, bytes_total,
-                        error_code, error_message, created_at, updated_at
+                        error_code, error_message, created_at, updated_at, priority, options_json
                  FROM jobs WHERE id = ?1;",
                 params![id],
                 row_to_job,
@@ -599,8 +766,8 @@ impl Database {
             "SELECT id, url, title, site, media_kind, engine_tier, format_id, convert_to,
                     output_dir, output_path, gallery_group_id, headers_json, auth_mode,
                     status, percent, speed, eta, bytes_downloaded, bytes_total,
-                    error_code, error_message, created_at, updated_at
-             FROM jobs ORDER BY created_at DESC;",
+                    error_code, error_message, created_at, updated_at, priority, options_json
+             FROM jobs ORDER BY priority DESC, created_at DESC;",
         )?;
         let rows = stmt.query_map([], row_to_job)?;
         let mut items = Vec::new();
@@ -610,14 +777,30 @@ impl Database {
         Ok(items)
     }
 
+    pub fn set_job_priority(&self, id: &str, priority: i64) -> DlyResult<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        conn.execute(
+            "UPDATE jobs SET priority = ?2, updated_at = ?3 WHERE id = ?1;",
+            params![id, priority, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn max_job_priority(&self) -> DlyResult<i64> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        Ok(conn.query_row("SELECT COALESCE(MAX(priority), 0) FROM jobs;", [], |r| r.get(0))?)
+    }
+
     pub fn insert_library_item(&self, item: &LibraryItemRow) -> DlyResult<()> {
+        let tags_json = serde_json::to_string(&item.tags).unwrap_or_else(|_| "[]".to_string());
         let conn = self.conn.lock().expect("database mutex poisoned");
         conn.execute(
             "INSERT INTO library_items (
                 id, job_id, gallery_group_id, title, source_url, site, media_kind,
                 file_path, file_ext, file_size, width, height, duration_secs,
-                thumbnail_path, file_missing, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16);",
+                thumbnail_path, file_missing, created_at, is_favorite, tags_json, collection_id, notes
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20);",
             params![
                 item.id,
                 item.job_id,
@@ -635,19 +818,24 @@ impl Database {
                 item.thumbnail_path,
                 i64::from(item.file_missing),
                 item.created_at,
+                i64::from(item.is_favorite),
+                tags_json,
+                item.collection_id,
+                item.notes,
             ],
         )?;
         Ok(())
     }
 
     pub fn upsert_library_item(&self, item: &LibraryItemRow) -> DlyResult<()> {
+        let tags_json = serde_json::to_string(&item.tags).unwrap_or_else(|_| "[]".to_string());
         let conn = self.conn.lock().expect("database mutex poisoned");
         conn.execute(
             "INSERT INTO library_items (
                 id, job_id, gallery_group_id, title, source_url, site, media_kind,
                 file_path, file_ext, file_size, width, height, duration_secs,
-                thumbnail_path, file_missing, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                thumbnail_path, file_missing, created_at, is_favorite, tags_json, collection_id, notes
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
              ON CONFLICT(file_path) DO UPDATE SET
                 job_id = excluded.job_id,
                 gallery_group_id = excluded.gallery_group_id,
@@ -679,6 +867,10 @@ impl Database {
                 item.thumbnail_path,
                 i64::from(item.file_missing),
                 item.created_at,
+                i64::from(item.is_favorite),
+                tags_json,
+                item.collection_id,
+                item.notes,
             ],
         )?;
         Ok(())
@@ -784,7 +976,8 @@ impl Database {
             .query_row(
                 "SELECT id, job_id, gallery_group_id, title, source_url, site, media_kind,
                         file_path, file_ext, file_size, width, height, duration_secs,
-                        thumbnail_path, file_missing, created_at
+                        thumbnail_path, file_missing, created_at,
+                        is_favorite, tags_json, collection_id, notes
                  FROM library_items WHERE id = ?1;",
                 params![id],
                 row_to_library_item,
@@ -793,7 +986,7 @@ impl Database {
     }
 
     pub fn list_library_items(&self) -> DlyResult<Vec<LibraryItemRow>> {
-        self.query_library_items(None, None, None)
+        self.query_library_items_filtered(None, None, None, false, None, None)
     }
 
     pub fn query_library_items(
@@ -801,6 +994,18 @@ impl Database {
         kind_filter: Option<&str>,
         search: Option<&str>,
         sort: Option<&str>,
+    ) -> DlyResult<Vec<LibraryItemRow>> {
+        self.query_library_items_filtered(kind_filter, search, sort, false, None, None)
+    }
+
+    pub fn query_library_items_filtered(
+        &self,
+        kind_filter: Option<&str>,
+        search: Option<&str>,
+        sort: Option<&str>,
+        favorites_only: bool,
+        tag_filter: Option<&str>,
+        collection_id: Option<&str>,
     ) -> DlyResult<Vec<LibraryItemRow>> {
         let kind_norm = kind_filter
             .map(str::trim)
@@ -810,6 +1015,15 @@ impl Database {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| format!("%{}%", s.to_ascii_lowercase()));
+        let tag_pat = tag_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("%\"{}\"%", s.to_ascii_lowercase()));
+        let coll_norm = collection_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+            .map(str::to_string);
+        let fav_flag: Option<i64> = if favorites_only { Some(1) } else { None };
         let order_by = match sort.unwrap_or("date_desc") {
             "date_asc" => "created_at ASC",
             "size_desc" => "COALESCE(file_size, 0) DESC, created_at DESC",
@@ -821,21 +1035,204 @@ impl Database {
         let sql = format!(
             "SELECT id, job_id, gallery_group_id, title, source_url, site, media_kind,
                     file_path, file_ext, file_size, width, height, duration_secs,
-                    thumbnail_path, file_missing, created_at
+                    thumbnail_path, file_missing, created_at,
+                    is_favorite, tags_json, collection_id, notes
              FROM library_items
              WHERE (?1 IS NULL OR LOWER(media_kind) = ?1)
-               AND (?2 IS NULL OR LOWER(title) LIKE ?2 OR LOWER(source_url) LIKE ?2 OR LOWER(COALESCE(site, '')) LIKE ?2)
+               AND (?2 IS NULL OR LOWER(title) LIKE ?2 OR LOWER(source_url) LIKE ?2 OR LOWER(COALESCE(site, '')) LIKE ?2 OR LOWER(COALESCE(tags_json, '')) LIKE ?2)
+               AND (?3 IS NULL OR is_favorite = ?3)
+               AND (?4 IS NULL OR LOWER(COALESCE(tags_json, '[]')) LIKE ?4)
+               AND (?5 IS NULL OR collection_id = ?5)
              ORDER BY {order_by};"
         );
 
         let conn = self.conn.lock().expect("database mutex poisoned");
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![kind_norm, search_pat], row_to_library_item)?;
+        let rows = stmt.query_map(
+            params![kind_norm, search_pat, fav_flag, tag_pat, coll_norm],
+            row_to_library_item,
+        )?;
         let mut items = Vec::new();
         for item in rows {
             items.push(item?);
         }
         Ok(items)
+    }
+
+    pub fn toggle_library_favorite(&self, id: &str) -> DlyResult<bool> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let current: i64 = conn.query_row(
+            "SELECT is_favorite FROM library_items WHERE id = ?1;",
+            params![id],
+            |r| r.get(0),
+        )?;
+        let next = if current == 0 { 1 } else { 0 };
+        conn.execute(
+            "UPDATE library_items SET is_favorite = ?2 WHERE id = ?1;",
+            params![id, next],
+        )?;
+        Ok(next != 0)
+    }
+
+    pub fn set_library_item_tags(&self, id: &str, tags: &[String]) -> DlyResult<()> {
+        let mut cleaned: Vec<String> = Vec::new();
+        for t in tags {
+            let norm = t.trim().to_ascii_lowercase();
+            if !norm.is_empty() && !cleaned.contains(&norm) {
+                cleaned.push(norm);
+            }
+        }
+        let json = serde_json::to_string(&cleaned).unwrap_or_else(|_| "[]".to_string());
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        conn.execute(
+            "UPDATE library_items SET tags_json = ?2 WHERE id = ?1;",
+            params![id, json],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_library_item_collection(
+        &self,
+        id: &str,
+        collection_id: Option<&str>,
+    ) -> DlyResult<()> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        conn.execute(
+            "UPDATE library_items SET collection_id = ?2 WHERE id = ?1;",
+            params![id, collection_id.map(str::trim).filter(|s| !s.is_empty())],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_library_item_notes(&self, id: &str, notes: Option<&str>) -> DlyResult<()> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        conn.execute(
+            "UPDATE library_items SET notes = ?2 WHERE id = ?1;",
+            params![id, notes.map(str::trim).filter(|s| !s.is_empty())],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_collections(&self) -> DlyResult<Vec<CollectionRow>> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT c.id, c.name, c.color, COUNT(l.id) AS item_count, c.created_at
+             FROM collections c
+             LEFT JOIN library_items l ON l.collection_id = c.id
+             GROUP BY c.id
+             ORDER BY LOWER(c.name) ASC;",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(CollectionRow {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                color: row.get(2)?,
+                item_count: row.get(3)?,
+                created_at: row.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn create_collection(&self, name: &str, color: Option<&str>) -> DlyResult<CollectionRow> {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return Err(DlyError::InvalidInput(
+                "collection name must not be empty".to_string(),
+            ));
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        let col = color.map(str::trim).filter(|s| !s.is_empty());
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        conn.execute(
+            "INSERT INTO collections (id, name, color, created_at) VALUES (?1, ?2, ?3, ?4);",
+            params![id, clean, col, now],
+        )?;
+        Ok(CollectionRow {
+            id,
+            name: clean.to_string(),
+            color: col.map(str::to_string),
+            item_count: 0,
+            created_at: now,
+        })
+    }
+
+    pub fn delete_collection(&self, id: &str) -> DlyResult<bool> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        conn.execute(
+            "UPDATE library_items SET collection_id = NULL WHERE collection_id = ?1;",
+            params![id],
+        )?;
+        let affected = conn.execute("DELETE FROM collections WHERE id = ?1;", params![id])?;
+        Ok(affected > 0)
+    }
+
+    pub fn find_duplicate_by_url(&self, url: &str) -> DlyResult<Option<LibraryItemRow>> {
+        let clean = url.trim().trim_end_matches('/');
+        let with_slash = format!("{clean}/");
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        Ok(conn
+            .query_row(
+                "SELECT id, job_id, gallery_group_id, title, source_url, site, media_kind,
+                        file_path, file_ext, file_size, width, height, duration_secs,
+                        thumbnail_path, file_missing, created_at,
+                        is_favorite, tags_json, collection_id, notes
+                 FROM library_items
+                 WHERE (source_url = ?1 OR source_url = ?2) AND file_missing = 0
+                 ORDER BY created_at DESC
+                 LIMIT 1;",
+                params![clean, with_slash],
+                row_to_library_item,
+            )
+            .optional()?)
+    }
+
+    pub fn get_storage_breakdown(&self) -> DlyResult<StorageBreakdown> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT LOWER(media_kind), COUNT(*), COALESCE(SUM(COALESCE(file_size, 0)), 0)
+             FROM library_items
+             WHERE file_missing = 0
+             GROUP BY LOWER(media_kind);",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut b = StorageBreakdown::default();
+        for row in rows {
+            let (kind, count, bytes) = row?;
+            b.total_count += count;
+            b.total_bytes += bytes;
+            match kind.as_str() {
+                "video" => {
+                    b.video_count += count;
+                    b.video_bytes += bytes;
+                }
+                "audio" => {
+                    b.audio_count += count;
+                    b.audio_bytes += bytes;
+                }
+                "image" => {
+                    b.image_count += count;
+                    b.image_bytes += bytes;
+                }
+                "gif" => {
+                    b.gif_count += count;
+                    b.gif_bytes += bytes;
+                }
+                _ => {}
+            }
+        }
+        Ok(b)
     }
 
     pub fn set_library_item_missing(&self, id: &str, missing: bool) -> DlyResult<()> {
@@ -873,6 +1270,8 @@ impl Database {
 }
 
 fn row_to_library_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<LibraryItemRow> {
+    let tags_raw: String = row.get(17)?;
+    let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
     Ok(LibraryItemRow {
         id: row.get(0)?,
         job_id: row.get(1)?,
@@ -890,6 +1289,10 @@ fn row_to_library_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<LibraryItemR
         thumbnail_path: row.get(13)?,
         file_missing: row.get::<_, i64>(14)? != 0,
         created_at: row.get(15)?,
+        is_favorite: row.get::<_, i64>(16)? != 0,
+        tags,
+        collection_id: row.get(18)?,
+        notes: row.get(19)?,
     })
 }
 
@@ -918,6 +1321,8 @@ fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
         error_message: row.get(20)?,
         created_at: row.get(21)?,
         updated_at: row.get(22)?,
+        priority: row.get(23)?,
+        options_json: row.get(24)?,
     })
 }
 

@@ -11,6 +11,8 @@ pub struct ProgressTick {
     pub percent: f64,
     pub speed: Option<String>,
     pub eta: Option<String>,
+    pub bytes_downloaded: Option<u64>,
+    pub bytes_total: Option<u64>,
 }
 
 fn strip_ansi_csi(input: &str) -> String {
@@ -33,29 +35,43 @@ fn strip_ansi_csi(input: &str) -> String {
     out
 }
 
-/// Parses a structured `yt-dlp --progress-template "dly:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s"` line.
+/// Parses a structured `yt-dlp --progress-template "dly:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes,progress.total_bytes_estimate)s"` line.
+/// Also accepts legacy 3-field progress lines.
 pub fn parse_progress_line(line: &str) -> Option<ProgressTick> {
     let stripped = strip_ansi_csi(line);
     let raw = stripped.trim().strip_prefix("dly:")?;
-    let mut parts = raw.splitn(3, '|');
+    let mut parts = raw.splitn(5, '|');
 
     let percent_raw = parts.next()?.trim().trim_end_matches('%').trim();
     let percent = percent_raw.parse::<f64>().ok()?;
     let speed = parts
         .next()
         .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "NA")
+        .filter(|s| !s.is_empty() && *s != "NA" && *s != "None")
         .map(String::from);
     let eta = parts
         .next()
         .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "NA")
+        .filter(|s| !s.is_empty() && *s != "NA" && *s != "None")
         .map(String::from);
+    let parse_opt_u64 = |s: Option<&str>| -> Option<u64> {
+        let t = s?.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("na") || t.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        t.parse::<u64>()
+            .ok()
+            .or_else(|| t.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0).map(|v| v as u64))
+    };
+    let bytes_downloaded = parse_opt_u64(parts.next());
+    let bytes_total = parse_opt_u64(parts.next());
 
     Some(ProgressTick {
         percent,
         speed,
         eta,
+        bytes_downloaded,
+        bytes_total,
     })
 }
 
@@ -115,6 +131,22 @@ pub struct InspectItem {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ChapterInfo {
+    pub title: String,
+    pub start_time: f64,
+    pub end_time: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitleTrack {
+    pub lang: String,
+    pub name: Option<String>,
+    pub is_auto: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct InspectResult {
     pub source_url: String,
     pub site: String,
@@ -126,6 +158,20 @@ pub struct InspectResult {
     pub formats: Vec<FormatOption>,
     pub items: Vec<InspectItem>,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub chapters: Vec<ChapterInfo>,
+    #[serde(default)]
+    pub subtitles: Vec<SubtitleTrack>,
+    #[serde(default)]
+    pub uploader: Option<String>,
+    #[serde(default)]
+    pub upload_date: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub is_playlist_url: bool,
+    #[serde(default)]
+    pub auth_required_hint: bool,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -446,6 +492,69 @@ pub fn classify_error_text(stderr: &str, url: &str) -> DlyError {
         trimmed.chars().take(400).collect()
     };
     DlyError::Extraction(snippet)
+}
+
+pub fn is_auth_required_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    const AUTH_KEYWORDS: &[&str] = &[
+        "sign in",
+        "log in",
+        "login required",
+        "private video",
+        "members-only",
+        "members only",
+        "age-restricted",
+        "confirm your age",
+        "cookies-from-browser",
+        "use --cookies",
+        "authentication required",
+        "401 unauthorized",
+        "not logged in",
+    ];
+    AUTH_KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+pub fn is_transient_stream_403(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("http error 403")
+        || lower.contains("403: forbidden")
+        || lower.contains("unable to download video data")
+        || lower.contains("sabr streaming")
+        || lower.contains("requested format is not available")
+        || lower.contains("signature extraction failed")
+        || lower.contains("n challenge")
+}
+
+pub fn is_single_watch_url(raw_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let path = parsed.path().to_ascii_lowercase();
+    let is_yt = host.contains("youtube.com") || host == "youtu.be" || host.ends_with(".youtu.be");
+    if is_yt {
+        if host.contains("youtu.be") {
+            return path.len() > 1;
+        }
+        if path == "/watch" && parsed.query_pairs().any(|(k, _)| k == "v") {
+            return true;
+        }
+        if path.starts_with("/shorts/") || path.starts_with("/live/") || path.starts_with("/embed/") {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_playlist_like_url(raw_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    let path = parsed.path().to_ascii_lowercase();
+    if path.contains("/playlist") || path.contains("/album/") || path.contains("/sets/") {
+        return true;
+    }
+    parsed.query_pairs().any(|(k, _)| k == "list")
 }
 
 pub fn format_speed(bytes_per_sec: f64) -> String {

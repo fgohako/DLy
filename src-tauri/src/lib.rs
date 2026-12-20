@@ -11,7 +11,7 @@ pub mod process;
 pub mod queue;
 pub mod updater;
 
-use db::{AppSettings, BinaryStateRow, Database, JobRow, LibraryItemRow};
+use db::{AppSettings, BinaryStateRow, CollectionRow, Database, JobRow, LibraryItemRow, StorageBreakdown};
 use engine::{validate_http_url, InspectResult, RequestAuth};
 use error::DlyError;
 use extractors::{AutoInstallHandle, RouterContext};
@@ -21,7 +21,7 @@ use native::{
     NativeMessage, NativeResponse,
 };
 use paths::{default_dly_download_root, managed_bin_dir, resolve_app_data_dir};
-use queue::{DownloadQueue, EnqueueRequest, JobEvent, ProgressEmitter, QueueManager};
+use queue::{DownloadQueue, EnqueueRequest, JobEvent, JobLogEvent, LogEmitter, ProgressEmitter, QueueManager};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -56,6 +56,15 @@ impl AppState {
         binary_emitter: Option<BinaryProgressEmitter>,
         initial_inspect_urls: Vec<String>,
     ) -> Result<(Self, AppSettings), String> {
+        Self::bootstrap_full(emitter, binary_emitter, None, initial_inspect_urls)
+    }
+
+    pub fn bootstrap_full(
+        emitter: ProgressEmitter,
+        binary_emitter: Option<BinaryProgressEmitter>,
+        log_emitter: Option<LogEmitter>,
+        initial_inspect_urls: Vec<String>,
+    ) -> Result<(Self, AppSettings), String> {
         let app_data_dir = resolve_app_data_dir().map_err(|e| e.to_string())?;
         auth::cleanup_stale_cookie_files(&app_data_dir);
 
@@ -66,7 +75,7 @@ impl AppState {
         let http = updater::build_http_client().map_err(|e| e.to_string())?;
         let binary_usage = Arc::new(BinaryUsageTracker::new());
         let install_locks = Arc::new(BinaryInstallLocks::new());
-        let queue = QueueManager::new_with_bootstrapper(
+        let queue = QueueManager::new_full(
             Arc::clone(&db),
             app_data_dir.clone(),
             http.clone(),
@@ -75,6 +84,7 @@ impl AppState {
             binary_emitter.clone(),
             settings.max_concurrent,
             emitter,
+            log_emitter,
         );
         let _ = queue.recover_interrupted_jobs();
 
@@ -216,6 +226,7 @@ async fn inspect_url(
     headers: Option<HashMap<String, String>>,
     cookie_file: Option<String>,
     cookies_from_browser: Option<String>,
+    single_video_only: Option<bool>,
 ) -> Result<InspectResult, String> {
     let default_dl = AppState::default_download_dir_str()?;
     let settings = state.db.load_settings(&default_dl).map_err(fmt_err)?;
@@ -248,9 +259,15 @@ async fn inspect_url(
         }),
     };
 
-    extractors::inspect_url(&ctx, &url, &headers.unwrap_or_default(), &auth)
-        .await
-        .map_err(fmt_err)
+    extractors::inspect_url_with_mode(
+        &ctx,
+        &url,
+        &headers.unwrap_or_default(),
+        &auth,
+        single_video_only,
+    )
+    .await
+    .map_err(fmt_err)
 }
 
 #[tauri::command]
@@ -300,16 +317,236 @@ fn delete_job(state: tauri::State<'_, AppState>, job_id: String) -> Result<bool,
 }
 
 #[tauri::command]
+async fn pause_all_jobs(state: tauri::State<'_, AppState>) -> Result<usize, String> {
+    state.queue.pause_all_jobs().await.map_err(fmt_err)
+}
+
+#[tauri::command]
+fn resume_all_jobs(state: tauri::State<'_, AppState>) -> Result<Vec<JobRow>, String> {
+    state.queue.resume_all_jobs().map_err(fmt_err)
+}
+
+#[tauri::command]
+fn retry_all_failed(state: tauri::State<'_, AppState>) -> Result<Vec<JobRow>, String> {
+    state.queue.retry_all_failed().map_err(fmt_err)
+}
+
+#[tauri::command]
+fn move_job_to_top(state: tauri::State<'_, AppState>, job_id: String) -> Result<JobRow, String> {
+    state.queue.move_job_to_top(&job_id).map_err(fmt_err)
+}
+
+#[tauri::command]
+fn get_job_logs(state: tauri::State<'_, AppState>, job_id: String) -> Vec<String> {
+    state.queue.get_job_logs(&job_id)
+}
+
+#[tauri::command]
+fn check_duplicate_url(
+    state: tauri::State<'_, AppState>,
+    url: String,
+) -> Result<Option<LibraryItemRow>, String> {
+    state.db.find_duplicate_by_url(&url).map_err(fmt_err)
+}
+
+#[tauri::command]
 fn list_library_items(
     state: tauri::State<'_, AppState>,
     kind: Option<String>,
     search: Option<String>,
     sort: Option<String>,
+    favorites_only: Option<bool>,
+    tag: Option<String>,
+    collection_id: Option<String>,
 ) -> Result<Vec<LibraryItemRow>, String> {
     state
         .db
-        .query_library_items(kind.as_deref(), search.as_deref(), sort.as_deref())
+        .query_library_items_filtered(
+            kind.as_deref(),
+            search.as_deref(),
+            sort.as_deref(),
+            favorites_only.unwrap_or(false),
+            tag.as_deref(),
+            collection_id.as_deref(),
+        )
         .map_err(fmt_err)
+}
+
+#[tauri::command]
+fn toggle_library_favorite(state: tauri::State<'_, AppState>, id: String) -> Result<bool, String> {
+    state.db.toggle_library_favorite(&id).map_err(fmt_err)
+}
+
+#[tauri::command]
+fn set_library_item_tags(
+    state: tauri::State<'_, AppState>,
+    id: String,
+    tags: Vec<String>,
+) -> Result<(), String> {
+    state.db.set_library_item_tags(&id, &tags).map_err(fmt_err)
+}
+
+#[tauri::command]
+fn set_library_item_collection(
+    state: tauri::State<'_, AppState>,
+    id: String,
+    collection_id: Option<String>,
+) -> Result<(), String> {
+    state
+        .db
+        .set_library_item_collection(&id, collection_id.as_deref())
+        .map_err(fmt_err)
+}
+
+#[tauri::command]
+fn set_library_item_notes(
+    state: tauri::State<'_, AppState>,
+    id: String,
+    notes: Option<String>,
+) -> Result<(), String> {
+    state
+        .db
+        .set_library_item_notes(&id, notes.as_deref())
+        .map_err(fmt_err)
+}
+
+#[tauri::command]
+fn bulk_tag_library_items(
+    state: tauri::State<'_, AppState>,
+    ids: Vec<String>,
+    tag: String,
+) -> Result<usize, String> {
+    let clean_tag = tag.trim().to_ascii_lowercase();
+    if clean_tag.is_empty() {
+        return Ok(0);
+    }
+    let mut updated = 0usize;
+    for id in ids {
+        if let Some(mut item) = state.db.get_library_item(&id).map_err(fmt_err)? {
+            if !item.tags.contains(&clean_tag) {
+                item.tags.push(clean_tag.clone());
+                state
+                    .db
+                    .set_library_item_tags(&id, &item.tags)
+                    .map_err(fmt_err)?;
+                updated += 1;
+            }
+        }
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+fn bulk_delete_library_items(
+    state: tauri::State<'_, AppState>,
+    ids: Vec<String>,
+    delete_files: bool,
+) -> Result<usize, String> {
+    let mut count = 0usize;
+    for id in ids {
+        if delete_library_item(state.clone(), id, delete_files)? {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+#[tauri::command]
+fn list_collections(state: tauri::State<'_, AppState>) -> Result<Vec<CollectionRow>, String> {
+    state.db.list_collections().map_err(fmt_err)
+}
+
+#[tauri::command]
+fn create_collection(
+    state: tauri::State<'_, AppState>,
+    name: String,
+    color: Option<String>,
+) -> Result<CollectionRow, String> {
+    state
+        .db
+        .create_collection(&name, color.as_deref())
+        .map_err(fmt_err)
+}
+
+#[tauri::command]
+fn delete_collection(state: tauri::State<'_, AppState>, id: String) -> Result<bool, String> {
+    state.db.delete_collection(&id).map_err(fmt_err)
+}
+
+#[tauri::command]
+fn get_storage_breakdown(state: tauri::State<'_, AppState>) -> Result<StorageBreakdown, String> {
+    state.db.get_storage_breakdown().map_err(fmt_err)
+}
+
+#[tauri::command]
+async fn capture_video_frame(
+    state: tauri::State<'_, AppState>,
+    id: String,
+    timestamp_secs: f64,
+) -> Result<String, String> {
+    let item = state
+        .db
+        .get_library_item(&id)
+        .map_err(fmt_err)?
+        .ok_or_else(|| String::from("Library item not found"))?;
+    let default_dl = AppState::default_download_dir_str()?;
+    let settings = state.db.load_settings(&default_dl).map_err(fmt_err)?;
+    let bin_dir = managed_bin_dir(&state.app_data_dir);
+    let ffmpeg = updater::resolve_binary(
+        ManagedTool::Ffmpeg,
+        updater::custom_path_for_tool(&settings, ManagedTool::Ffmpeg),
+        &bin_dir,
+    );
+    let src = Path::new(&item.file_path);
+    let parent = src.parent().unwrap_or_else(|| Path::new("."));
+    let stem = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("frame");
+    let frame_stem = format!("{stem}_frame_{}s", timestamp_secs.max(0.0).round() as u64);
+    let out = paths::unique_output_path(parent, &frame_stem, Some("png"));
+    let saved = media::capture_video_frame(src, timestamp_secs, &out, ffmpeg.path.as_deref())
+        .await
+        .map_err(fmt_err)?;
+    Ok(saved.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn export_library_manifest(
+    state: tauri::State<'_, AppState>,
+    format: String,
+    output_path: Option<String>,
+) -> Result<String, String> {
+    let items = state.db.list_library_items().map_err(fmt_err)?;
+    let content = if format.eq_ignore_ascii_case("csv") {
+        let mut out = String::from("id,title,site,media_kind,file_ext,file_size,is_favorite,tags,file_path,source_url,created_at\n");
+        for i in &items {
+            let esc = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+            out.push_str(&format!(
+                "{},{},{},{},{},{},{},{},{},{},{}\n",
+                esc(&i.id),
+                esc(&i.title),
+                esc(i.site.as_deref().unwrap_or("")),
+                esc(&i.media_kind),
+                esc(i.file_ext.as_deref().unwrap_or("")),
+                i.file_size.unwrap_or(0),
+                i.is_favorite,
+                esc(&i.tags.join(";")),
+                esc(&i.file_path),
+                esc(&i.source_url),
+                esc(&i.created_at),
+            ));
+        }
+        out
+    } else {
+        serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?
+    };
+
+    if let Some(target) = output_path.filter(|p| !p.trim().is_empty()) {
+        std::fs::write(&target, &content).map_err(|e| e.to_string())?;
+        return Ok(target);
+    }
+    Ok(content)
 }
 
 #[tauri::command]
@@ -433,9 +670,14 @@ pub fn run_with_initial_urls(initial_inspect_urls: Vec<String>) {
                 Arc::new(move |event: BinaryProgressEvent| {
                     let _ = bin_handle.emit("dly://binary-progress", &event);
                 });
-            let (app_state, settings) = AppState::bootstrap_with_emitters(
+            let log_handle = app.handle().clone();
+            let log_emitter: LogEmitter = Arc::new(move |event: JobLogEvent| {
+                let _ = log_handle.emit("dly://job-log", &event);
+            });
+            let (app_state, settings) = AppState::bootstrap_full(
                 emitter,
                 Some(Arc::clone(&binary_emitter)),
+                Some(log_emitter),
                 initial_inspect_urls,
             )
             .map_err(std::io::Error::other)?;
@@ -568,7 +810,25 @@ pub fn run_with_initial_urls(initial_inspect_urls: Vec<String>) {
             retry_job,
             clear_finished_jobs,
             delete_job,
+            pause_all_jobs,
+            resume_all_jobs,
+            retry_all_failed,
+            move_job_to_top,
+            get_job_logs,
+            check_duplicate_url,
             list_library_items,
+            toggle_library_favorite,
+            set_library_item_tags,
+            set_library_item_collection,
+            set_library_item_notes,
+            bulk_tag_library_items,
+            bulk_delete_library_items,
+            list_collections,
+            create_collection,
+            delete_collection,
+            get_storage_breakdown,
+            capture_video_frame,
+            export_library_manifest,
             delete_library_item,
             refresh_library_missing_status,
             prune_missing_library_items,
