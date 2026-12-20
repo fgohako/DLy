@@ -279,6 +279,11 @@ function registerContextMenus() {
         title: "Save as GIF with DLy",
         contexts: ["video", "image"],
       },
+      {
+        id: "dly-download-mp3",
+        title: "Extract Audio (MP3) with DLy",
+        contexts: ["page", "link", "video", "audio"],
+      },
     ];
     for (const item of items) {
       api.contextMenus.create(item, () => {
@@ -303,7 +308,12 @@ api?.contextMenus?.onClicked?.addListener(async (info, tab) => {
 
   const includeCookies = await getCookieOptInPref();
   const isInspect = info.menuItemId === "dly-inspect-page";
-  const convertTo = info.menuItemId === "dly-download-gif" ? "gif" : "native";
+  const convertTo =
+    info.menuItemId === "dly-download-gif"
+      ? "gif"
+      : info.menuItemId === "dly-download-mp3"
+        ? "mp3"
+        : "native";
   const mediaKind =
     info.mediaType === "video" || info.mediaType === "audio" || info.mediaType === "image"
       ? info.mediaType
