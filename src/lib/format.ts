@@ -145,13 +145,23 @@ export function conversionLabel(target: ConversionTarget): string {
     case "gif":
       return "GIF (2-pass palette)";
     case "mp4":
-      return "MP4 (H.264 / AAC)";
+      return "MP4 (Original / Faststart)";
+    case "mp4H264":
+      return "MP4 (H.264 Compatible)";
+    case "mkv":
+      return "MKV Container";
+    case "webm":
+      return "WebM (VP9 / Opus)";
     case "mp3":
-      return "MP3 audio";
+      return "MP3 (320k Audio)";
     case "m4a":
-      return "M4A audio";
+      return "M4A (AAC Audio)";
     case "opus":
-      return "Opus audio";
+      return "Opus Audio";
+    case "flac":
+      return "FLAC (Lossless Audio)";
+    case "wav":
+      return "WAV (PCM Audio)";
     case "png":
       return "PNG image";
     case "jpg":
