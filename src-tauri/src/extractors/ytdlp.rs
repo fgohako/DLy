@@ -1,8 +1,8 @@
 use crate::engine::{
     classify_error_text, extract_site_host, is_auth_required_error, is_playlist_like_url,
     is_single_watch_url, is_transient_stream_403, parse_progress_line, sanitize_request_headers,
-    ChapterInfo, EngineTier, FormatOption, InspectItem, InspectResult, ProgressUpdate,
-    RequestAuth, SubtitleTrack,
+    ChapterInfo, EngineTier, FormatOption, InspectItem, InspectResult, ProgressUpdate, RequestAuth,
+    SubtitleTrack,
 };
 use crate::error::{DlyError, DlyResult};
 use crate::paths::{sanitize_extension, to_ytdlp_output_template, unique_output_path, MediaKind};
@@ -663,7 +663,14 @@ where
         .job_tag
         .as_deref()
         .filter(|s| !s.trim().is_empty())
-        .map(|s| format!(".dly-stage-{}", s.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect::<String>()))
+        .map(|s| {
+            format!(
+                ".dly-stage-{}",
+                s.chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .collect::<String>()
+            )
+        })
         .unwrap_or_else(|| format!(".dly-stage-{}", uuid::Uuid::new_v4()));
     let stage_dir = output_dir.join(stage_name);
     tokio::fs::create_dir_all(&stage_dir)
@@ -704,13 +711,24 @@ where
     if opts.resume {
         args.push(String::from("--continue"));
     }
-    if let Some(rate) = opts.limit_rate.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(rate) = opts
+        .limit_rate
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         args.push(String::from("--limit-rate"));
         args.push(rate.to_string());
     }
     if let (Some(start), Some(end)) = (
-        opts.clip_start.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-        opts.clip_end.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        opts.clip_start
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        opts.clip_end
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
     ) {
         args.push(String::from("--download-sections"));
         args.push(format!("*{start}-{end}"));

@@ -378,17 +378,18 @@ where
         .map(|b| Arc::new(RateLimiter::new(b)));
 
     // Multi-segment concurrent HTTP Range download for fresh video/audio (or explicitly requested) downloads.
-    let should_try_segmented =
-        connections > 1
-            && existing_bytes == 0
-            && (matches!(req.media_kind, MediaKind::Video | MediaKind::Audio)
-                || req.min_segment_bytes.is_some());
+    let should_try_segmented = connections > 1
+        && existing_bytes == 0
+        && (matches!(req.media_kind, MediaKind::Video | MediaKind::Audio)
+            || req.min_segment_bytes.is_some());
     if should_try_segmented {
         let probe_auth = RequestAuth {
             cookie_header: req.cookie_header.clone(),
             ..Default::default()
         };
-        if let Ok(Some(probe)) = probe_direct_media(client, &req.url, &req.headers, &probe_auth).await {
+        if let Ok(Some(probe)) =
+            probe_direct_media(client, &req.url, &req.headers, &probe_auth).await
+        {
             if probe.accepts_ranges {
                 if let Some(total) = probe.content_length.filter(|&t| t >= min_seg) {
                     match download_direct_segmented(
@@ -405,11 +406,16 @@ where
                     .await
                     {
                         Ok(()) => {
-                            let resolved_final = if req.target_override.is_none() && final_path.exists() {
-                                unique_output_path(&req.output_dir, &clamped_stem, clamped_ext.as_deref())
-                            } else {
-                                final_path
-                            };
+                            let resolved_final =
+                                if req.target_override.is_none() && final_path.exists() {
+                                    unique_output_path(
+                                        &req.output_dir,
+                                        &clamped_stem,
+                                        clamped_ext.as_deref(),
+                                    )
+                                } else {
+                                    final_path
+                                };
                             tokio::fs::rename(&part_path, &resolved_final).await?;
                             on_progress(ProgressUpdate {
                                 percent: 100.0,
@@ -702,7 +708,9 @@ where
             }
             Err(join_err) => {
                 cleanup_segment_files(part_path, seg_count).await;
-                return Err(DlyError::Extraction(format!("segment worker failed: {join_err}")));
+                return Err(DlyError::Extraction(format!(
+                    "segment worker failed: {join_err}"
+                )));
             }
         }
     }

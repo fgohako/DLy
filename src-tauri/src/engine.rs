@@ -59,9 +59,12 @@ pub fn parse_progress_line(line: &str) -> Option<ProgressTick> {
         if t.is_empty() || t.eq_ignore_ascii_case("na") || t.eq_ignore_ascii_case("none") {
             return None;
         }
-        t.parse::<u64>()
-            .ok()
-            .or_else(|| t.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0).map(|v| v as u64))
+        t.parse::<u64>().ok().or_else(|| {
+            t.parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| v as u64)
+        })
     };
     let bytes_downloaded = parse_opt_u64(parts.next());
     let bytes_total = parse_opt_u64(parts.next());
@@ -539,7 +542,8 @@ pub fn is_single_watch_url(raw_url: &str) -> bool {
         if path == "/watch" && parsed.query_pairs().any(|(k, _)| k == "v") {
             return true;
         }
-        if path.starts_with("/shorts/") || path.starts_with("/live/") || path.starts_with("/embed/") {
+        if path.starts_with("/shorts/") || path.starts_with("/live/") || path.starts_with("/embed/")
+        {
             return true;
         }
     }

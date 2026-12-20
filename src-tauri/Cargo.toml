@@ -1,6 +1,6 @@
 [package]
 name = "dly"
-version = "1.10.0"
+version = "1.20.0"
 description = "Cross-platform desktop video & media downloader"
 authors = ["DLy Contributors"]
 license = "MIT"

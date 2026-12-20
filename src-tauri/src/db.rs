@@ -404,7 +404,12 @@ impl Database {
     pub fn table_columns(&self, table: &str) -> DlyResult<Vec<String>> {
         if !matches!(
             table,
-            "settings" | "binary_state" | "gallery_groups" | "jobs" | "library_items" | "collections"
+            "settings"
+                | "binary_state"
+                | "gallery_groups"
+                | "jobs"
+                | "library_items"
+                | "collections"
         ) {
             return Err(DlyError::InvalidInput(format!("unknown table: {table}")));
         }
@@ -789,7 +794,11 @@ impl Database {
 
     pub fn max_job_priority(&self) -> DlyResult<i64> {
         let conn = self.conn.lock().expect("database mutex poisoned");
-        Ok(conn.query_row("SELECT COALESCE(MAX(priority), 0) FROM jobs;", [], |r| r.get(0))?)
+        Ok(
+            conn.query_row("SELECT COALESCE(MAX(priority), 0) FROM jobs;", [], |r| {
+                r.get(0)
+            })?,
+        )
     }
 
     pub fn insert_library_item(&self, item: &LibraryItemRow) -> DlyResult<()> {
