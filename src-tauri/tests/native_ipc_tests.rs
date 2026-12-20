@@ -1,23 +1,19 @@
 use dly_lib::auth::auth_tmp_dir;
 use dly_lib::db::{AppSettings, Database};
-use dly_lib::manifests::{
-    detect_browsers_in, install_all_in, is_valid_chromium_extension_id, uninstall_all_in,
-};
+use dly_lib::manifests::{install_all_in, is_valid_chromium_extension_id, uninstall_all_in};
 use dly_lib::native::{
     execute_headless_download, native_message_to_enqueue, parse_dly_deep_link, read_frame_async,
-    read_frame_sync, send_ipc_message, start_ipc_server, write_frame_async, write_frame_sync,
-    IpcHandler, NativeAction, NativeMessage, NativeResponse, MAX_FRAME_BYTES, NATIVE_HOST_NAME,
+    read_frame_sync, write_frame_async, write_frame_sync, NativeAction, NativeMessage,
+    NativeResponse, MAX_FRAME_BYTES,
 };
 use image::{ImageBuffer, Rgba};
 use std::fs;
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
 
 fn sample_png_bytes() -> Vec<u8> {
     let img = ImageBuffer::from_fn(64, 64, |x, y| Rgba([x as u8, y as u8, 220, 255]));

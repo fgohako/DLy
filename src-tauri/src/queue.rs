@@ -1,15 +1,15 @@
 use crate::auth::{build_auth_material, AuthMaterial};
-use crate::db::{AppSettings, Database, JobRow, LibraryItemRow};
+use crate::db::{AppSettings, Database, GalleryGroupRow, JobRow, LibraryItemRow};
 use crate::engine::{extract_site_host, validate_http_url, EngineTier};
 use crate::error::{DlyError, DlyResult};
 use crate::extractors::direct::{download_direct, DirectDownloadRequest};
 use crate::extractors::gallery::download_gallery_dl;
-use crate::extractors::ytdlp::{download_ytdlp, JsRuntimeSpec};
-use crate::extractors::{inspect_url, AutoInstallHandle, RouterContext};
+use crate::extractors::ytdlp::{download_ytdlp_multi, JsRuntimeSpec, YtDlpDownloadOptions};
+use crate::extractors::{inspect_url_with_mode, AutoInstallHandle, RouterContext};
 use crate::media::{convert_media_file, generate_thumbnail, probe_media_info, ConversionTarget};
 use crate::paths::{
-    default_dly_download_root, managed_bin_dir, resolve_output_dir, sanitize_extension,
-    thumbnails_dir, MediaKind,
+    default_dly_download_root, managed_bin_dir, match_domain_rule, resolve_output_dir,
+    sanitize_extension, thumbnails_dir, DomainRule, MediaKind,
 };
 use crate::process::kill_process_tree;
 use crate::updater::{
@@ -18,7 +18,7 @@ use crate::updater::{
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use tokio::sync::{watch, Mutex, Semaphore};
@@ -52,6 +52,24 @@ impl DownloadQueue {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct JobOptions {
+    pub clip_start: Option<String>,
+    pub clip_end: Option<String>,
+    pub sponsorblock_remove: Option<String>,
+    #[serde(default)]
+    pub split_chapters: bool,
+    pub subtitle_langs: Option<String>,
+    #[serde(default)]
+    pub embed_subs: bool,
+    pub embed_metadata: Option<bool>,
+    pub embed_thumbnail: Option<bool>,
+    pub filename_template: Option<String>,
+    pub single_video_only: Option<bool>,
+    pub limit_rate_kbps: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EnqueueRequest {
     pub url: String,
     pub title: Option<String>,
@@ -65,7 +83,41 @@ pub struct EnqueueRequest {
     pub cookie_file: Option<String>,
     pub cookies_from_browser: Option<String>,
     pub cookie_header: Option<String>,
+    #[serde(default)]
+    pub priority: i64,
+    #[serde(default)]
+    pub clip_start: Option<String>,
+    #[serde(default)]
+    pub clip_end: Option<String>,
+    #[serde(default)]
+    pub sponsorblock_remove: Option<String>,
+    #[serde(default)]
+    pub split_chapters: bool,
+    #[serde(default)]
+    pub subtitle_langs: Option<String>,
+    #[serde(default)]
+    pub embed_subs: bool,
+    #[serde(default)]
+    pub embed_metadata: Option<bool>,
+    #[serde(default)]
+    pub embed_thumbnail: Option<bool>,
+    #[serde(default)]
+    pub filename_template: Option<String>,
+    #[serde(default)]
+    pub single_video_only: Option<bool>,
+    #[serde(default)]
+    pub limit_rate_kbps: Option<u64>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobLogEvent {
+    pub job_id: String,
+    pub line: String,
+    pub timestamp: String,
+}
+
+pub type LogEmitter = Arc<dyn Fn(JobLogEvent) + Send + Sync>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -84,6 +136,8 @@ pub struct JobEvent {
     pub bytes_total: Option<i64>,
     pub thumbnail_path: Option<String>,
     pub error_code: Option<String>,
+    #[serde(default)]
+    pub priority: i64,
 }
 
 pub type ProgressEmitter = Arc<dyn Fn(JobEvent) + Send + Sync>;
@@ -104,8 +158,12 @@ pub struct QueueManager {
     semaphore: RwLock<Arc<Semaphore>>,
     active: StdMutex<HashMap<String, ActiveJobControl>>,
     ephemeral_auth: StdMutex<HashMap<String, AuthMaterial>>,
+    job_logs: StdMutex<HashMap<String, VecDeque<String>>>,
     emitter: ProgressEmitter,
+    log_emitter: Option<LogEmitter>,
 }
+
+const MAX_JOB_LOG_LINES: usize = 150;
 
 impl QueueManager {
     pub fn new(
@@ -139,6 +197,31 @@ impl QueueManager {
         max_concurrent: usize,
         emitter: ProgressEmitter,
     ) -> Arc<Self> {
+        Self::new_full(
+            db,
+            app_data_dir,
+            http,
+            binary_usage,
+            install_locks,
+            binary_emitter,
+            max_concurrent,
+            emitter,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_full(
+        db: Arc<Database>,
+        app_data_dir: PathBuf,
+        http: reqwest::Client,
+        binary_usage: Arc<BinaryUsageTracker>,
+        install_locks: Arc<BinaryInstallLocks>,
+        binary_emitter: Option<BinaryProgressEmitter>,
+        max_concurrent: usize,
+        emitter: ProgressEmitter,
+        log_emitter: Option<LogEmitter>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             db,
             app_data_dir,
@@ -149,8 +232,38 @@ impl QueueManager {
             semaphore: RwLock::new(Arc::new(Semaphore::new(max_concurrent.clamp(1, 10)))),
             active: StdMutex::new(HashMap::new()),
             ephemeral_auth: StdMutex::new(HashMap::new()),
+            job_logs: StdMutex::new(HashMap::new()),
             emitter,
+            log_emitter,
         })
+    }
+
+    pub fn append_job_log(&self, job_id: &str, line: String) {
+        let timestamp = Utc::now().to_rfc3339();
+        {
+            let mut logs = self.job_logs.lock().expect("job_logs mutex poisoned");
+            let entry = logs.entry(job_id.to_string()).or_default();
+            if entry.len() >= MAX_JOB_LOG_LINES {
+                entry.pop_front();
+            }
+            entry.push_back(line.clone());
+        }
+        if let Some(cb) = &self.log_emitter {
+            (cb)(JobLogEvent {
+                job_id: job_id.to_string(),
+                line,
+                timestamp,
+            });
+        }
+    }
+
+    pub fn get_job_logs(&self, job_id: &str) -> Vec<String> {
+        self.job_logs
+            .lock()
+            .expect("job_logs mutex poisoned")
+            .get(job_id)
+            .map(|d| d.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     pub fn recover_interrupted_jobs(&self) -> DlyResult<usize> {
@@ -190,12 +303,19 @@ impl QueueManager {
         let site = extract_site_host(&parsed_url);
         let settings = self.load_settings()?;
         let kind = req.media_kind.unwrap_or(MediaKind::Video);
+        let rules: Vec<DomainRule> =
+            serde_json::from_str(&settings.domain_rules_json).unwrap_or_default();
+        let matched_rule = match_domain_rule(&rules, &site);
+        let effective_folder = req
+            .gallery_folder
+            .as_deref()
+            .or_else(|| matched_rule.and_then(|r| r.subfolder.as_deref()));
         let output_dir = resolve_output_dir(
             Path::new(&settings.download_dir),
             settings.folder_organization,
             kind,
             Some(&site),
-            req.gallery_folder.as_deref(),
+            effective_folder,
         );
 
         let auth = build_auth_material(
@@ -225,6 +345,36 @@ impl QueueManager {
             })
             .map(str::to_string);
 
+        let job_opts = JobOptions {
+            clip_start: req.clip_start.clone(),
+            clip_end: req.clip_end.clone(),
+            sponsorblock_remove: req.sponsorblock_remove.clone(),
+            split_chapters: req.split_chapters,
+            subtitle_langs: req.subtitle_langs.clone(),
+            embed_subs: req.embed_subs,
+            embed_metadata: req.embed_metadata,
+            embed_thumbnail: req.embed_thumbnail,
+            filename_template: req.filename_template.clone(),
+            single_video_only: req.single_video_only,
+            limit_rate_kbps: req.limit_rate_kbps,
+        };
+        let has_opts = job_opts.clip_start.is_some()
+            || job_opts.clip_end.is_some()
+            || job_opts.sponsorblock_remove.is_some()
+            || job_opts.split_chapters
+            || job_opts.subtitle_langs.is_some()
+            || job_opts.embed_subs
+            || job_opts.embed_metadata.is_some()
+            || job_opts.embed_thumbnail.is_some()
+            || job_opts.filename_template.is_some()
+            || job_opts.single_video_only.is_some()
+            || job_opts.limit_rate_kbps.is_some();
+        let options_json = if has_opts {
+            serde_json::to_string(&job_opts).ok()
+        } else {
+            None
+        };
+
         let now = Utc::now().to_rfc3339();
         let row = JobRow {
             id: Uuid::new_v4().to_string(),
@@ -250,6 +400,8 @@ impl QueueManager {
             error_message: None,
             created_at: now.clone(),
             updated_at: now,
+            priority: req.priority,
+            options_json,
         };
 
         self.db.insert_job(&row)?;
@@ -413,6 +565,58 @@ impl QueueManager {
         self.db.clear_finished_jobs()
     }
 
+    pub async fn pause_all_jobs(&self) -> DlyResult<usize> {
+        let ids: Vec<String> = self
+            .active
+            .lock()
+            .expect("active mutex poisoned")
+            .keys()
+            .cloned()
+            .collect();
+        let count = ids.len();
+        for id in ids {
+            let _ = self.pause_job(&id).await;
+        }
+        Ok(count)
+    }
+
+    pub fn resume_all_jobs(self: &Arc<Self>) -> DlyResult<Vec<JobRow>> {
+        let jobs = self.db.list_jobs()?;
+        let mut resumed = Vec::new();
+        for job in jobs {
+            if job.status == "paused" {
+                if let Ok(updated) = self.retry_job(&job.id) {
+                    resumed.push(updated);
+                }
+            }
+        }
+        Ok(resumed)
+    }
+
+    pub fn retry_all_failed(self: &Arc<Self>) -> DlyResult<Vec<JobRow>> {
+        let jobs = self.db.list_jobs()?;
+        let mut retried = Vec::new();
+        for job in jobs {
+            if matches!(job.status.as_str(), "failed" | "cancelled") {
+                if let Ok(updated) = self.retry_job(&job.id) {
+                    retried.push(updated);
+                }
+            }
+        }
+        Ok(retried)
+    }
+
+    pub fn move_job_to_top(&self, job_id: &str) -> DlyResult<JobRow> {
+        let max_p = self.db.max_job_priority()?;
+        self.db.set_job_priority(job_id, max_p + 1)?;
+        let updated = self
+            .db
+            .get_job(job_id)?
+            .ok_or_else(|| DlyError::InvalidInput(format!("Job '{job_id}' not found")))?;
+        self.emit_job_row(&updated, None);
+        Ok(updated)
+    }
+
     async fn execute_job(
         self: &Arc<Self>,
         job_id: &str,
@@ -434,7 +638,7 @@ impl QueueManager {
         let _permit = sem.acquire_owned().await.map_err(|_| DlyError::Cancelled)?;
 
         let result = self
-            .execute_job_inner(job_id, resume, held_auth.as_ref(), cancel_rx)
+            .execute_job_inner(self, job_id, resume, held_auth.as_ref(), cancel_rx)
             .await;
 
         let was_paused = self
@@ -500,6 +704,7 @@ impl QueueManager {
 
     async fn execute_job_inner(
         &self,
+        mgr: &Arc<Self>,
         job_id: &str,
         resume: bool,
         held_auth: Option<&AuthMaterial>,
@@ -540,6 +745,12 @@ impl QueueManager {
         let req_auth = auth_mat.as_request_auth();
         let bin_dir = managed_bin_dir(&self.app_data_dir);
 
+        let job_opts: JobOptions = job
+            .options_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+
         let mut tier = Self::parse_engine_tier(job.engine_tier.as_deref());
         let mut kind = MediaKind::parse(&job.media_kind);
         let mut title = job.title.clone();
@@ -560,10 +771,56 @@ impl QueueManager {
                     binary_emitter: self.binary_emitter.clone(),
                 }),
             };
-            let inspected = inspect_url(&ctx, &job.url, &headers, &req_auth).await?;
+            let inspected = inspect_url_with_mode(
+                &ctx,
+                &job.url,
+                &headers,
+                &req_auth,
+                job_opts.single_video_only,
+            )
+            .await?;
             tier = Some(inspected.tier);
             if title.is_none() {
                 title = Some(inspected.title.clone());
+            }
+            if inspected.items.len() > 1 && job_opts.single_video_only != Some(true) {
+                let grp_id = job
+                    .gallery_group_id
+                    .clone()
+                    .unwrap_or_else(|| format!("grp-{}", Uuid::new_v4()));
+                let _ = self.db.insert_gallery_group(&GalleryGroupRow {
+                    id: grp_id.clone(),
+                    title: inspected.title.clone(),
+                    source_url: job.url.clone(),
+                    site: Some(site.clone()),
+                    folder_path: Some(job.output_dir.clone()),
+                    item_count: inspected.items.len() as i64,
+                    created_at: Utc::now().to_rfc3339(),
+                });
+                let child_tier = if inspected.tier == EngineTier::HtmlScrape {
+                    EngineTier::Direct
+                } else {
+                    inspected.tier
+                };
+                for extra_item in inspected.items.iter().skip(1) {
+                    let _ = mgr.enqueue(EnqueueRequest {
+                        url: extra_item.url.clone(),
+                        title: Some(extra_item.title.clone()),
+                        media_kind: Some(extra_item.media_kind),
+                        engine_tier: Some(child_tier),
+                        gallery_folder: Some(inspected.title.clone()),
+                        gallery_group_id: Some(grp_id.clone()),
+                        headers: if extra_item.headers.is_empty() {
+                            Some(headers.clone())
+                        } else {
+                            Some(extra_item.headers.clone())
+                        },
+                        cookie_file: None,
+                        cookies_from_browser: None,
+                        cookie_header: req_auth.cookie_header.clone(),
+                        ..Default::default()
+                    });
+                }
             }
             if let Some(first) = inspected.items.first() {
                 kind = first.media_kind;
@@ -650,8 +907,12 @@ impl QueueManager {
                 bytes_total: tick.bytes_total.map(|n| n as i64),
                 thumbnail_path: None,
                 error_code: None,
+                priority: 0,
             });
         };
+
+        let effective_limit_kbps = job_opts.limit_rate_kbps.or(settings.speed_limit_kbps);
+        let speed_limit_bps = effective_limit_kbps.filter(|&k| k > 0).map(|k| k * 1024);
 
         let ffmpeg_bin = resolve_binary(
             ManagedTool::Ffmpeg,
@@ -677,6 +938,9 @@ impl QueueManager {
                         cookie_header: req_auth.cookie_header.clone(),
                         resume,
                         target_override: None,
+                        connections: settings.direct_connections,
+                        speed_limit_bps,
+                        min_segment_bytes: None,
                     },
                     cancel_rx.clone(),
                     on_progress,
@@ -761,26 +1025,60 @@ impl QueueManager {
                     .as_ref()
                     .map(|_| self.binary_usage.acquire(ManagedTool::Ffmpeg));
 
+                let limit_rate_arg = effective_limit_kbps
+                    .filter(|&k| k > 0)
+                    .map(|k| format!("{k}K"));
+                let ytdlp_opts = YtDlpDownloadOptions {
+                    format_id: job.format_id.clone(),
+                    filename_template: job_opts
+                        .filename_template
+                        .clone()
+                        .or_else(|| Some(settings.filename_template.clone())),
+                    resume,
+                    single_video_only: job_opts.single_video_only.unwrap_or(false),
+                    clip_start: job_opts.clip_start.clone(),
+                    clip_end: job_opts.clip_end.clone(),
+                    sponsorblock_remove: job_opts
+                        .sponsorblock_remove
+                        .clone()
+                        .or_else(|| settings.default_sponsorblock.clone()),
+                    split_chapters: job_opts.split_chapters,
+                    subtitle_langs: job_opts.subtitle_langs.clone(),
+                    embed_subs: job_opts.embed_subs,
+                    embed_metadata: job_opts
+                        .embed_metadata
+                        .unwrap_or(settings.default_embed_metadata),
+                    embed_thumbnail: job_opts
+                        .embed_thumbnail
+                        .unwrap_or(settings.default_embed_thumbnail),
+                    limit_rate: limit_rate_arg,
+                    job_tag: Some(job_id.to_string()),
+                };
+
                 let pid_cb_slot = Arc::clone(&pid_slot);
-                let path = download_ytdlp(
+                let log_mgr = Arc::clone(mgr);
+                let log_job_id = job_id.to_string();
+                let paths = download_ytdlp_multi(
                     &ytdlp_path,
                     ffmpeg_yt.path.as_deref(),
                     js_runtime.as_ref(),
                     &job.url,
                     &output_dir,
-                    job.format_id.as_deref(),
-                    None,
+                    &ytdlp_opts,
                     &headers,
                     &req_auth,
                     move |pid| {
                         *pid_cb_slot.lock().expect("pid lock poisoned") = Some(pid);
                     },
                     on_progress,
+                    move |line| {
+                        log_mgr.append_job_log(&log_job_id, line);
+                    },
                     cancel_rx.clone(),
                 )
                 .await?;
                 *pid_slot.lock().expect("pid lock poisoned") = None;
-                vec![path]
+                paths
             }
             EngineTier::GalleryDl => {
                 let mut gdl_bin = resolve_binary(
@@ -839,6 +1137,9 @@ impl QueueManager {
                                 cookie_header: req_auth.cookie_header.clone(),
                                 resume,
                                 target_override: None,
+                                connections: settings.direct_connections,
+                                speed_limit_bps,
+                                min_segment_bytes: None,
                             },
                             cancel_rx.clone(),
                             on_progress,
@@ -964,6 +1265,10 @@ impl QueueManager {
                 thumbnail_path: thumb.map(|p| p.to_string_lossy().into_owned()),
                 file_missing: false,
                 created_at: Utc::now().to_rfc3339(),
+                is_favorite: false,
+                tags: Vec::new(),
+                collection_id: None,
+                notes: None,
             };
             self.db.upsert_library_item(&lib_row)?;
             library_items.push(lib_row);
@@ -1016,6 +1321,7 @@ impl QueueManager {
             bytes_total: job.bytes_total,
             thumbnail_path,
             error_code: job.error_code.clone(),
+            priority: job.priority,
         });
     }
 }

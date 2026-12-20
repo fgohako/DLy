@@ -154,6 +154,13 @@ pub fn parse_gallery_dl_json(raw: &str, source_url: &str) -> DlyResult<InspectRe
         formats: Vec::new(),
         items,
         warnings: Vec::new(),
+        chapters: Vec::new(),
+        subtitles: Vec::new(),
+        uploader: None,
+        upload_date: None,
+        description: None,
+        is_playlist_url: false,
+        auth_required_hint: false,
     })
 }
 

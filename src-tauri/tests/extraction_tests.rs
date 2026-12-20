@@ -191,6 +191,9 @@ async fn direct_download_fresh_resume_and_cancel() {
             cookie_header: None,
             resume: true,
             target_override: None,
+            connections: 1,
+            speed_limit_bps: None,
+            min_segment_bytes: None,
         },
         rx1,
         |_| {},
@@ -218,6 +221,9 @@ async fn direct_download_fresh_resume_and_cancel() {
             cookie_header: None,
             resume: true,
             target_override: Some(resume_target.clone()),
+            connections: 1,
+            speed_limit_bps: None,
+            min_segment_bytes: None,
         },
         rx2,
         |_| {},
@@ -242,6 +248,9 @@ async fn direct_download_fresh_resume_and_cancel() {
             cookie_header: None,
             resume: true,
             target_override: None,
+            connections: 1,
+            speed_limit_bps: None,
+            min_segment_bytes: None,
         },
         rx3,
         |_| {},
@@ -484,4 +493,149 @@ fn error_classifier_progress_ansi_and_flat_playlist_url_regression() {
     }"#;
     let parsed = parse_ytdlp_json(playlist_json, "https://video.example/playlist").unwrap();
     assert_eq!(parsed.items[0].url, "https://video.example/watch?v=1");
+}
+
+#[test]
+fn parses_ytdlp_chapters_subtitles_and_metadata() {
+    let raw = r#"{
+        "id": "ch1",
+        "title": "Deep Dive",
+        "uploader": "Tech Lab",
+        "upload_date": "20261112",
+        "description": "Full walkthrough",
+        "duration": 180.0,
+        "formats": [
+            {"format_id": "22", "ext": "mp4", "height": 720, "vcodec": "avc1", "acodec": "mp4a"}
+        ],
+        "chapters": [
+            {"title": "Intro", "start_time": 0.0, "end_time": 45.0},
+            {"title": "Core", "start_time": 45.0, "end_time": 180.0}
+        ],
+        "subtitles": {
+            "en": [{"ext": "vtt", "name": "English"}],
+            "live_chat": [{"ext": "json"}]
+        },
+        "automatic_captions": {
+            "ar": [{"ext": "vtt"}],
+            "en": [{"ext": "vtt"}]
+        }
+    }"#;
+    let res = parse_ytdlp_json(raw, "https://www.youtube.com/watch?v=ch1&list=PL123").unwrap();
+    assert_eq!(res.uploader.as_deref(), Some("Tech Lab"));
+    assert_eq!(res.upload_date.as_deref(), Some("20261112"));
+    assert_eq!(res.chapters.len(), 2);
+    assert_eq!(res.chapters[0].title, "Intro");
+    assert_eq!(res.subtitles.len(), 2);
+    assert_eq!(res.subtitles[0].lang, "en");
+    assert!(!res.subtitles[0].is_auto);
+    assert_eq!(res.subtitles[1].lang, "ar");
+    assert!(res.subtitles[1].is_auto);
+}
+
+#[tokio::test]
+async fn direct_download_multi_segment_range_assembles_exact_bytes() {
+    let payload: Vec<u8> = (0..16384).map(|i| (i % 253) as u8).collect();
+    let payload_srv = Arc::new(payload.clone());
+    let range_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let range_hits_srv = Arc::clone(&range_hits);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let data = Arc::clone(&payload_srv);
+            let hits = Arc::clone(&range_hits_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("HEAD ") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        data.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    return;
+                }
+                let mut start = 0usize;
+                let mut end = data.len() - 1;
+                let mut is_range = false;
+                for line in req.lines() {
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(val) = lower.strip_prefix("range: bytes=") {
+                        is_range = true;
+                        hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if let Some((s, e)) = val.trim().split_once('-') {
+                            start = s.parse().unwrap_or(0);
+                            end = if e.is_empty() {
+                                data.len() - 1
+                            } else {
+                                e.parse().unwrap_or(data.len() - 1)
+                            };
+                        }
+                    }
+                }
+                if is_range {
+                    let slice = &data[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len(),
+                        slice.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(slice).await;
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&data).await;
+                }
+            });
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let client = reqwest::Client::new();
+    let url = url::Url::parse(&format!("http://{addr}/big.mp4")).unwrap();
+    let (_tx, rx) = watch::channel(false);
+
+    let outcome = download_direct(
+        &client,
+        DirectDownloadRequest {
+            url,
+            output_dir: dir.path().to_path_buf(),
+            stem_hint: Some("big".to_string()),
+            ext_hint: Some("mp4".to_string()),
+            media_kind: MediaKind::Video,
+            headers: HashMap::new(),
+            cookie_header: None,
+            resume: false,
+            target_override: None,
+            connections: 4,
+            speed_limit_bps: None,
+            min_segment_bytes: Some(1024),
+        },
+        rx,
+        |_| {},
+    )
+    .await
+    .unwrap();
+
+    server.abort();
+    assert_eq!(outcome.file_size, 16384);
+    assert_eq!(fs::read(&outcome.output_path).unwrap(), payload);
+    assert!(
+        range_hits.load(std::sync::atomic::Ordering::SeqCst) >= 4,
+        "expected >=4 HTTP Range requests for 4-segment download"
+    );
 }

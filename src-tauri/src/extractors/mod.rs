@@ -110,6 +110,16 @@ pub async fn inspect_url(
     headers: &HashMap<String, String>,
     auth: &RequestAuth,
 ) -> DlyResult<InspectResult> {
+    inspect_url_with_mode(ctx, raw_url, headers, auth, None).await
+}
+
+pub async fn inspect_url_with_mode(
+    ctx: &RouterContext,
+    raw_url: &str,
+    headers: &HashMap<String, String>,
+    auth: &RequestAuth,
+    single_video_only: Option<bool>,
+) -> DlyResult<InspectResult> {
     let parsed_url = validate_http_url(raw_url)?;
     let url_str = parsed_url.as_str();
     let is_manifest = is_streaming_manifest(&parsed_url, None);
@@ -177,7 +187,7 @@ pub async fn inspect_url(
                         .path
                         .as_ref()
                         .map(|_| ctx.binary_usage.acquire(ManagedTool::Ffmpeg));
-                    match ytdlp::inspect_ytdlp(
+                    match ytdlp::inspect_ytdlp_with_mode(
                         ytdlp_path,
                         ffmpeg_bin.path.as_deref(),
                         js_runtime.as_ref(),
@@ -185,6 +195,7 @@ pub async fn inspect_url(
                         headers,
                         auth,
                         45,
+                        single_video_only,
                     )
                     .await
                     {

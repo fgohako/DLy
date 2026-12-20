@@ -232,6 +232,13 @@ pub fn scrape_html_media(html: &str, base_url: &url::Url) -> InspectResult {
         formats: Vec::new(),
         items,
         warnings: Vec::new(),
+        chapters: Vec::new(),
+        subtitles: Vec::new(),
+        uploader: None,
+        upload_date: None,
+        description: None,
+        is_playlist_url: false,
+        auth_required_hint: false,
     }
 }
 

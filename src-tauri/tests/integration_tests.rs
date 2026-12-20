@@ -2,8 +2,9 @@ use dly_lib::db::{AppSettings, BinaryStateRow, Database, JobRow, LibraryItemRow}
 use dly_lib::engine::{parse_progress_line, ProgressTick};
 use dly_lib::error::DlyError;
 use dly_lib::paths::{
-    clamp_filename_for_dir, resolve_output_dir, sanitize_filename, truncate_utf8_safe,
-    unique_output_path, FolderOrganization, MediaKind,
+    clamp_filename_for_dir, match_domain_rule, render_filename_template, resolve_output_dir,
+    sanitize_filename, to_ytdlp_output_template, truncate_utf8_safe, unique_output_path,
+    DomainRule, FilenameTokens, FolderOrganization, MediaKind,
 };
 use dly_lib::updater::{
     atomic_swap_with_rollback, decode_manifest_bytes, download_and_verify_to_file,
@@ -30,8 +31,14 @@ fn parses_ytdlp_progress_line() {
             percent: 42.5,
             speed: Some("5.20MiB/s".to_string()),
             eta: Some("00:18".to_string()),
+            bytes_downloaded: None,
+            bytes_total: None,
         }
     );
+
+    let full = parse_progress_line("dly: 50.0%| 2.00MiB/s|00:10|1048576|2097152").unwrap();
+    assert_eq!(full.bytes_downloaded, Some(1_048_576));
+    assert_eq!(full.bytes_total, Some(2_097_152));
 }
 
 #[test]
@@ -149,7 +156,7 @@ fn sqlite_wal_persistence_and_no_cookie_columns() {
 
     {
         let db = Database::open(&db_file).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 1);
+        assert_eq!(db.schema_version().unwrap(), 2);
         assert_eq!(db.journal_mode().unwrap().to_ascii_lowercase(), "wal");
         assert!(db.busy_timeout_ms().unwrap() >= 5000);
 
@@ -159,6 +166,7 @@ fn sqlite_wal_persistence_and_no_cookie_columns() {
             "settings",
             "binary_state",
             "gallery_groups",
+            "collections",
         ] {
             let cols = db.table_columns(table).unwrap();
             assert!(
@@ -225,6 +233,8 @@ fn sqlite_wal_persistence_and_no_cookie_columns() {
             error_message: None,
             created_at: "2026-12-06T00:00:00Z".to_string(),
             updated_at: "2026-12-06T00:00:00Z".to_string(),
+            priority: 0,
+            options_json: None,
         })
         .unwrap();
 
@@ -245,13 +255,17 @@ fn sqlite_wal_persistence_and_no_cookie_columns() {
             thumbnail_path: None,
             file_missing: false,
             created_at: "2026-12-06T00:00:00Z".to_string(),
+            is_favorite: false,
+            tags: Vec::new(),
+            collection_id: None,
+            notes: None,
         })
         .unwrap();
     }
 
     // Reopen across restart: schema idempotent, all records intact.
     let reopened = Database::open(&db_file).unwrap();
-    assert_eq!(reopened.schema_version().unwrap(), 1);
+    assert_eq!(reopened.schema_version().unwrap(), 2);
     let loaded = reopened.load_settings("/fallback").unwrap();
     assert_eq!(loaded.download_dir, "/tmp/dly-out");
     assert_eq!(loaded.max_concurrent, 4);
@@ -583,4 +597,194 @@ async fn streaming_download_emits_binary_progress_events() {
     let captured = events.lock().unwrap();
     assert!(captured.iter().any(|e| e.stage == "downloading" && e.bytes_total == Some(4096)));
     assert!(captured.iter().any(|e| e.stage == "verifying" && e.bytes_downloaded == 4096));
+}
+
+#[test]
+fn filename_templates_date_folder_and_domain_rules() {
+    let tokens = FilenameTokens {
+        title: "My:Demo",
+        site: "youtube",
+        uploader: "ChannelX",
+        id: "xyz99",
+        date: "2026-12-20",
+        ext: "mp4",
+        resolution: "1080p",
+    };
+    assert_eq!(
+        render_filename_template("{uploader} - {title} [{id}]", &tokens),
+        "ChannelX - My_Demo [xyz99]"
+    );
+    let yt_tmpl = to_ytdlp_output_template("{uploader} - {title} [{id}]");
+    assert!(yt_tmpl.contains("%(uploader,channel|unknown).60s"));
+    assert!(yt_tmpl.ends_with(".%(ext)s"));
+
+    let base = PathBuf::from("/tmp/DLyRoot");
+    let dated = resolve_output_dir(&base, FolderOrganization::ByDate, MediaKind::Video, None, None);
+    let folder = dated.file_name().unwrap().to_str().unwrap();
+    assert_eq!(folder.len(), 7);
+    assert_eq!(folder.chars().nth(4), Some('-'));
+
+    let rules = vec![
+        DomainRule {
+            domain: "youtube.com".to_string(),
+            subfolder: Some("YouTube".to_string()),
+            preset: Some("mp4".to_string()),
+        },
+        DomainRule {
+            domain: "soundcloud.com".to_string(),
+            subfolder: Some("Music".to_string()),
+            preset: Some("mp3".to_string()),
+        },
+    ];
+    assert_eq!(
+        match_domain_rule(&rules, "music.youtube.com").and_then(|r| r.subfolder.as_deref()),
+        Some("YouTube")
+    );
+    assert!(match_domain_rule(&rules, "example.org").is_none());
+}
+
+#[test]
+fn sqlite_v2_favorites_tags_collections_duplicates_breakdown_and_priority() {
+    let db = Database::open_in_memory().unwrap();
+    assert_eq!(db.schema_version().unwrap(), 2);
+
+    let coll = db.create_collection("Archive", Some("#14b8a6")).unwrap();
+    db.insert_library_item(&LibraryItemRow {
+        id: "a1".to_string(),
+        job_id: None,
+        gallery_group_id: None,
+        title: "Clip One".to_string(),
+        source_url: "https://example.com/clip-1".to_string(),
+        site: Some("example.com".to_string()),
+        media_kind: "video".to_string(),
+        file_path: "/tmp/clip1.mp4".to_string(),
+        file_ext: Some("mp4".to_string()),
+        file_size: Some(1000),
+        width: Some(1920),
+        height: Some(1080),
+        duration_secs: Some(10.0),
+        thumbnail_path: None,
+        file_missing: false,
+        created_at: "2026-12-20T00:00:00Z".to_string(),
+        is_favorite: false,
+        tags: vec![],
+        collection_id: None,
+        notes: None,
+    })
+    .unwrap();
+    db.insert_library_item(&LibraryItemRow {
+        id: "a2".to_string(),
+        job_id: None,
+        gallery_group_id: None,
+        title: "Track One".to_string(),
+        source_url: "https://example.com/track-1".to_string(),
+        site: Some("example.com".to_string()),
+        media_kind: "audio".to_string(),
+        file_path: "/tmp/track1.mp3".to_string(),
+        file_ext: Some("mp3".to_string()),
+        file_size: Some(500),
+        width: None,
+        height: None,
+        duration_secs: Some(180.0),
+        thumbnail_path: None,
+        file_missing: false,
+        created_at: "2026-12-20T00:01:00Z".to_string(),
+        is_favorite: false,
+        tags: vec![],
+        collection_id: None,
+        notes: None,
+    })
+    .unwrap();
+
+    assert!(db.toggle_library_favorite("a1").unwrap());
+    db.set_library_item_tags("a1", &["Tutorial".to_string(), "Rust".to_string()])
+        .unwrap();
+    db.set_library_item_collection("a1", Some(&coll.id)).unwrap();
+
+    let favs = db
+        .query_library_items_filtered(None, None, None, true, Some("rust"), Some(&coll.id))
+        .unwrap();
+    assert_eq!(favs.len(), 1);
+    assert_eq!(favs[0].id, "a1");
+    assert!(favs[0].is_favorite);
+    assert_eq!(favs[0].tags, vec!["tutorial", "rust"]);
+
+    let dup = db
+        .find_duplicate_by_url("https://example.com/clip-1/")
+        .unwrap()
+        .unwrap();
+    assert_eq!(dup.id, "a1");
+
+    let stats = db.get_storage_breakdown().unwrap();
+    assert_eq!(stats.total_bytes, 1500);
+    assert_eq!(stats.total_count, 2);
+    assert_eq!(stats.video_bytes, 1000);
+    assert_eq!(stats.audio_bytes, 500);
+
+    let colls = db.list_collections().unwrap();
+    assert_eq!(colls.len(), 1);
+    assert_eq!(colls[0].item_count, 1);
+
+    // Job priority ordering
+    for (id, prio) in [("j-low", 0), ("j-high", 10)] {
+        db.insert_job(&JobRow {
+            id: id.to_string(),
+            url: format!("https://example.com/{id}"),
+            title: None,
+            site: Some("example.com".to_string()),
+            media_kind: "video".to_string(),
+            engine_tier: Some("direct".to_string()),
+            format_id: None,
+            convert_to: None,
+            output_dir: "/tmp".to_string(),
+            output_path: None,
+            gallery_group_id: None,
+            headers_json: None,
+            auth_mode: None,
+            status: "queued".to_string(),
+            percent: 0.0,
+            speed: None,
+            eta: None,
+            bytes_downloaded: 0,
+            bytes_total: None,
+            error_code: None,
+            error_message: None,
+            created_at: "2026-12-20T00:00:00Z".to_string(),
+            updated_at: "2026-12-20T00:00:00Z".to_string(),
+            priority: prio,
+            options_json: None,
+        })
+        .unwrap();
+    }
+    let ordered = db.list_jobs().unwrap();
+    assert_eq!(ordered[0].id, "j-high");
+    assert_eq!(ordered[1].id, "j-low");
+}
+
+#[test]
+fn sqlite_migrates_v1_database_non_destructively_to_v2() {
+    let dir = tempdir().unwrap();
+    let db_file = dir.path().join("legacy_v1.db");
+    {
+        let conn = rusqlite::Connection::open(&db_file).unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+            CREATE TABLE binary_state (tool TEXT PRIMARY KEY, version TEXT, sha256 TEXT, source_url TEXT, installed_at TEXT, last_checked_at TEXT, latest_version TEXT, latest_sha256 TEXT, update_available INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE gallery_groups (id TEXT PRIMARY KEY, title TEXT NOT NULL, source_url TEXT NOT NULL, site TEXT, folder_path TEXT, item_count INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+            CREATE TABLE jobs (id TEXT PRIMARY KEY, url TEXT NOT NULL, title TEXT, site TEXT, media_kind TEXT NOT NULL DEFAULT 'video', engine_tier TEXT, format_id TEXT, convert_to TEXT, output_dir TEXT NOT NULL, output_path TEXT, gallery_group_id TEXT, headers_json TEXT, auth_mode TEXT, status TEXT NOT NULL DEFAULT 'queued', percent REAL NOT NULL DEFAULT 0.0, speed TEXT, eta TEXT, bytes_downloaded INTEGER NOT NULL DEFAULT 0, bytes_total INTEGER, error_code TEXT, error_message TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+            CREATE TABLE library_items (id TEXT PRIMARY KEY, job_id TEXT, gallery_group_id TEXT, title TEXT NOT NULL, source_url TEXT NOT NULL, site TEXT, media_kind TEXT NOT NULL, file_path TEXT NOT NULL UNIQUE, file_ext TEXT, file_size INTEGER, width INTEGER, height INTEGER, duration_secs REAL, thumbnail_path TEXT, file_missing INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+            INSERT INTO library_items (id, title, source_url, media_kind, file_path, created_at) VALUES ('old-1', 'Legacy Video', 'https://example.com/old', 'video', '/tmp/old.mp4', '2025-01-01T00:00:00Z');
+            PRAGMA user_version = 1;
+            ",
+        ).unwrap();
+    }
+    let migrated = Database::open(&db_file).unwrap();
+    assert_eq!(migrated.schema_version().unwrap(), 2);
+    let items = migrated.list_library_items().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].id, "old-1");
+    assert_eq!(items[0].title, "Legacy Video");
+    assert!(!items[0].is_favorite);
+    assert!(items[0].tags.is_empty());
 }
