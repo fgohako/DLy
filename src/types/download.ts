@@ -10,7 +10,7 @@ export type DownloadStatus =
 
 export type MediaKind = "video" | "image" | "gif" | "audio";
 
-export type FolderOrganization = "byMediaType" | "flat" | "bySite";
+export type FolderOrganization = "byMediaType" | "flat" | "bySite" | "byDate";
 
 export type EngineTier = "direct" | "ytDlp" | "galleryDl" | "htmlScrape";
 
@@ -22,9 +22,14 @@ export type ConversionTarget =
   | "native"
   | "gif"
   | "mp4"
+  | "mp4H264"
+  | "mkv"
+  | "webm"
   | "mp3"
   | "m4a"
   | "opus"
+  | "flac"
+  | "wav"
   | "png"
   | "jpg";
 
@@ -58,6 +63,18 @@ export interface InspectItem {
   headers: Record<string, string>;
 }
 
+export interface ChapterInfo {
+  title: string;
+  startTime: number;
+  endTime: number;
+}
+
+export interface SubtitleTrack {
+  lang: string;
+  name?: string | null;
+  isAuto: boolean;
+}
+
 export interface InspectResult {
   sourceUrl: string;
   site: string;
@@ -69,6 +86,13 @@ export interface InspectResult {
   formats: FormatOption[];
   items: InspectItem[];
   warnings: string[];
+  chapters?: ChapterInfo[];
+  subtitles?: SubtitleTrack[];
+  uploader?: string | null;
+  uploadDate?: string | null;
+  description?: string | null;
+  isPlaylistUrl?: boolean;
+  authRequiredHint?: boolean;
 }
 
 export interface MediaMetadata {
@@ -77,6 +101,20 @@ export interface MediaMetadata {
   thumbnail?: string;
   durationSecs?: number;
   formats: FormatOption[];
+}
+
+export interface MasteringOptions {
+  clipStart?: string;
+  clipEnd?: string;
+  sponsorblockRemove?: string;
+  splitChapters?: boolean;
+  subtitleLangs?: string;
+  embedSubs?: boolean;
+  embedMetadata?: boolean;
+  embedThumbnail?: boolean;
+  filenameTemplate?: string;
+  singleVideoOnly?: boolean;
+  limitRateKbps?: number;
 }
 
 export interface EnqueueRequest {
@@ -92,6 +130,18 @@ export interface EnqueueRequest {
   cookieFile?: string;
   cookiesFromBrowser?: string;
   cookieHeader?: string;
+  priority?: number;
+  clipStart?: string;
+  clipEnd?: string;
+  sponsorblockRemove?: string;
+  splitChapters?: boolean;
+  subtitleLangs?: string;
+  embedSubs?: boolean;
+  embedMetadata?: boolean;
+  embedThumbnail?: boolean;
+  filenameTemplate?: string;
+  singleVideoOnly?: boolean;
+  limitRateKbps?: number;
 }
 
 export interface JobRow {
@@ -118,6 +168,8 @@ export interface JobRow {
   errorMessage?: string | null;
   createdAt: string;
   updatedAt: string;
+  priority?: number;
+  optionsJson?: string | null;
 }
 
 export interface LibraryItemRow {
@@ -137,6 +189,58 @@ export interface LibraryItemRow {
   thumbnailPath?: string | null;
   fileMissing: boolean;
   createdAt: string;
+  isFavorite?: boolean;
+  tags?: string[];
+  collectionId?: string | null;
+  notes?: string | null;
+}
+
+export interface CollectionRow {
+  id: string;
+  name: string;
+  color?: string | null;
+  itemCount: number;
+  createdAt: string;
+}
+
+export interface StorageBreakdown {
+  totalBytes: number;
+  totalCount: number;
+  videoBytes: number;
+  videoCount: number;
+  audioBytes: number;
+  audioCount: number;
+  imageBytes: number;
+  imageCount: number;
+  gifBytes: number;
+  gifCount: number;
+}
+
+export interface DomainRule {
+  domain: string;
+  subfolder?: string | null;
+  preset?: string | null;
+}
+
+export interface BinaryProgressEvent {
+  tool: string;
+  stage: "checking" | "downloading" | "verifying" | "extracting" | "ready" | "error" | string;
+  percent: number;
+  bytesDownloaded: number;
+  bytesTotal?: number | null;
+  speed?: string | null;
+  error?: string | null;
+}
+
+export interface BootstrapReport {
+  statuses: BinaryStatus[];
+  failures: Record<string, string>;
+}
+
+export interface JobLogEvent {
+  jobId: string;
+  line: string;
+  timestamp: string;
 }
 
 export interface DownloadProgressEvent {
@@ -154,6 +258,7 @@ export interface DownloadProgressEvent {
   bytesTotal?: number;
   thumbnailPath?: string;
   errorCode?: string;
+  priority?: number;
 }
 
 export interface AppSettings {
@@ -171,6 +276,14 @@ export interface AppSettings {
   extensionAllowCookies: boolean;
   autoCheckUpdates: boolean;
   notifyOnHeadlessComplete: boolean;
+  speedLimitKbps?: number | null;
+  directConnections: number;
+  filenameTemplate: string;
+  domainRulesJson: string;
+  clipboardMonitor: boolean;
+  defaultEmbedMetadata: boolean;
+  defaultEmbedThumbnail: boolean;
+  defaultSponsorblock?: string | null;
 }
 
 export interface BinaryStatus {

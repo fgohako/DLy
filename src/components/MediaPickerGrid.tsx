@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { motion, useReducedMotion } from "motion/react";
 import {
   formatBytes,
   formatDimensions,
@@ -6,13 +7,15 @@ import {
   mediaKindLabel,
   tierLabel,
 } from "../lib/format";
+import { cappedStagger, resolveTransition, springSnappy, tactileTap } from "../lib/motion";
 import type {
   ConversionTarget,
   InspectItem,
   InspectResult,
+  LibraryItemRow,
+  MasteringOptions,
   MediaKind,
 } from "../types/download";
-import { FormatPicker } from "./FormatPicker";
 import {
   AlertIcon,
   AudioIcon,
@@ -21,6 +24,7 @@ import {
   FilmIcon,
   ImageIcon,
 } from "./Icons";
+import { StudioInspectPanel } from "./StudioInspectPanel";
 
 interface MediaPickerGridProps {
   result: InspectResult;
@@ -34,6 +38,11 @@ interface MediaPickerGridProps {
   onConvertToChange: (target: ConversionTarget) => void;
   galleryFolder: string;
   onGalleryFolderChange: (value: string) => void;
+  mastering: MasteringOptions;
+  onMasteringChange: (next: MasteringOptions) => void;
+  duplicateItem?: LibraryItemRow | null;
+  onOpenExistingDuplicate?: (item: LibraryItemRow) => void;
+  onTogglePlaylistMode?: (singleOnly: boolean) => void;
   onDownloadSelected: () => void;
   downloading: boolean;
 }
@@ -64,9 +73,15 @@ export function MediaPickerGrid({
   onConvertToChange,
   galleryFolder,
   onGalleryFolderChange,
+  mastering,
+  onMasteringChange,
+  duplicateItem,
+  onOpenExistingDuplicate,
+  onTogglePlaylistMode,
   onDownloadSelected,
   downloading,
 }: MediaPickerGridProps) {
+  const reduced = useReducedMotion();
   const [filter, setFilter] = useState<KindFilter>("all");
 
   const counts = useMemo(() => {
@@ -94,20 +109,21 @@ export function MediaPickerGrid({
     (k) => k === "all" || counts[k] > 0,
   );
 
-  const singleFormats = useMemo(() => {
-    if (result.formats.length > 0) return result.formats;
-    if (result.items.length === 1) return result.items[0].formats;
-    return [];
-  }, [result.formats, result.items]);
-
   return (
-    <section className="panel" aria-label="Inspected media picker">
+    <motion.section
+      className="panel"
+      aria-label="Inspected media picker"
+      initial={reduced ? { opacity: 0 } : { opacity: 0, y: 12, scale: 0.992 }}
+      animate={reduced ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }}
+      transition={resolveTransition(springSnappy, reduced)}
+    >
       <div className="panel-header">
         <div className="panel-title-block">
           <h2 className="panel-title">{result.title || result.sourceUrl}</h2>
           <div className="panel-meta">
             <span className="tag tag-accent">{tierLabel(result.tier)}</span>
             <span>{result.site}</span>
+            {result.uploader && <span>{result.uploader}</span>}
             <span className="tabular">{result.items.length} detected</span>
             {result.durationSecs ? (
               <span className="tabular">{formatDuration(result.durationSecs)}</span>
@@ -115,10 +131,11 @@ export function MediaPickerGrid({
           </div>
         </div>
 
-        <button
+        <motion.button
           type="button"
           className="btn btn-primary"
           disabled={selectedCount === 0 || downloading}
+          whileTap={tactileTap}
           onClick={onDownloadSelected}
         >
           <DownloadIcon size={15} />
@@ -127,10 +144,30 @@ export function MediaPickerGrid({
               ? "Queueing..."
               : `Download Selected (${selectedCount})`}
           </span>
-        </button>
+        </motion.button>
       </div>
 
       <div className="panel-body">
+        {duplicateItem && (
+          <div className="warning-banner" role="status">
+            <AlertIcon size={16} />
+            <div className="banner-inline-row">
+              <span>
+                <strong>Already in Library:</strong> {duplicateItem.title}
+              </span>
+              {onOpenExistingDuplicate && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => onOpenExistingDuplicate(duplicateItem)}
+                >
+                  Open Existing
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {result.warnings.length > 0 && (
           <div className="warning-banner" role="status">
             <AlertIcon size={16} />
@@ -138,15 +175,17 @@ export function MediaPickerGrid({
           </div>
         )}
 
-        <FormatPicker
-          formats={singleFormats}
+        <StudioInspectPanel
+          result={result}
           selectedFormatId={selectedFormatId}
           onFormatChange={onFormatChange}
           convertTo={convertTo}
           onConvertToChange={onConvertToChange}
-          isCollection={result.isCollection || result.items.length > 1}
           galleryFolder={galleryFolder}
           onGalleryFolderChange={onGalleryFolderChange}
+          mastering={mastering}
+          onMasteringChange={onMasteringChange}
+          onTogglePlaylistMode={onTogglePlaylistMode}
         />
 
         <div className="toolbar-row">
@@ -160,8 +199,17 @@ export function MediaPickerGrid({
                 className={`pill-btn ${filter === kind ? "is-active" : ""}`}
                 onClick={() => setFilter(kind)}
               >
-                <span>{kind === "all" ? "All" : mediaKindLabel(kind)}</span>
-                <span className="tabular">({counts[kind]})</span>
+                {filter === kind && (
+                  <motion.span
+                    layoutId="inspect-filter-pill"
+                    className="pill-indicator"
+                    transition={resolveTransition(springSnappy, reduced)}
+                  />
+                )}
+                <span className="pill-label">
+                  <span>{kind === "all" ? "All" : mediaKindLabel(kind)}</span>
+                  <span className="tabular">({counts[kind]})</span>
+                </span>
               </button>
             ))}
           </div>
@@ -187,26 +235,32 @@ export function MediaPickerGrid({
         </div>
 
         <div className="media-grid">
-          {visibleItems.map((item) => (
+          {visibleItems.map((item, idx) => (
             <PickerCard
               key={item.id}
               item={item}
+              index={idx}
+              reduced={Boolean(reduced)}
               selected={selectedIds.has(item.id)}
               onToggle={() => onToggleItem(item.id)}
             />
           ))}
         </div>
       </div>
-    </section>
+    </motion.section>
   );
 }
 
 function PickerCard({
   item,
+  index,
+  reduced,
   selected,
   onToggle,
 }: {
   item: InspectItem;
+  index: number;
+  reduced: boolean;
   selected: boolean;
   onToggle: () => void;
 }) {
@@ -214,7 +268,17 @@ function PickerCard({
   const duration = formatDuration(item.durationSecs);
 
   return (
-    <article className={`media-card ${selected ? "is-selected" : ""}`}>
+    <motion.article
+      className={`media-card ${selected ? "is-selected" : ""}`}
+      initial={reduced ? { opacity: 0 } : { opacity: 0, y: 8 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={
+        reduced
+          ? { duration: 0.01 }
+          : { duration: 0.2, delay: cappedStagger(index) }
+      }
+      whileTap={tactileTap}
+    >
       <div className="media-thumb-box">
         <button
           type="button"
@@ -252,7 +316,7 @@ function PickerCard({
 
           {(duration || dims) && (
             <div className="media-corner-br">
-              <span className="media-badge-overlay">{duration || dims}</span>
+              <span className="media-badge-overlay tabular">{duration || dims}</span>
             </div>
           )}
         </button>
@@ -262,7 +326,7 @@ function PickerCard({
         <div className="media-card-title" title={item.title || item.url}>
           {item.title || `Item #${item.index + 1}`}
         </div>
-        <div className="media-card-meta">
+        <div className="media-card-meta tabular">
           <span>#{item.index + 1}</span>
           <span>
             {item.filesizeApprox
@@ -271,6 +335,6 @@ function PickerCard({
           </span>
         </div>
       </div>
-    </article>
+    </motion.article>
   );
 }

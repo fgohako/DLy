@@ -5,13 +5,16 @@ import type {
   AppSettings,
   BinaryStateRow,
   BinaryStatus,
+  BootstrapReport,
   BrowserTargetStatus,
+  CollectionRow,
   EnqueueRequest,
   InspectResult,
   InstallReport,
   JobRow,
   LibraryItemRow,
   LibrarySortOption,
+  StorageBreakdown,
 } from "../types/download";
 
 export function isTauriRuntime(): boolean {
@@ -69,11 +72,16 @@ export async function installMissingBinaries(): Promise<BinaryStatus[]> {
   return invoke<BinaryStatus[]>("install_missing_binaries");
 }
 
+export async function bootstrapMissingBinaries(): Promise<BootstrapReport> {
+  return invoke<BootstrapReport>("bootstrap_missing_binaries");
+}
+
 export interface InspectUrlArgs {
   url: string;
   headers?: Record<string, string>;
   cookieFile?: string;
   cookiesFromBrowser?: string;
+  singleVideoOnly?: boolean;
 }
 
 export async function inspectUrl(args: InspectUrlArgs): Promise<InspectResult> {
@@ -82,6 +90,7 @@ export async function inspectUrl(args: InspectUrlArgs): Promise<InspectResult> {
     headers: args.headers,
     cookieFile: args.cookieFile,
     cookiesFromBrowser: args.cookiesFromBrowser,
+    singleVideoOnly: args.singleVideoOnly,
   });
 }
 
@@ -117,16 +126,112 @@ export async function deleteJob(jobId: string): Promise<boolean> {
   return invoke<boolean>("delete_job", { jobId });
 }
 
+export async function pauseAllJobs(): Promise<number> {
+  return invoke<number>("pause_all_jobs");
+}
+
+export async function resumeAllJobs(): Promise<JobRow[]> {
+  return invoke<JobRow[]>("resume_all_jobs");
+}
+
+export async function retryAllFailed(): Promise<JobRow[]> {
+  return invoke<JobRow[]>("retry_all_failed");
+}
+
+export async function moveJobToTop(jobId: string): Promise<JobRow> {
+  return invoke<JobRow>("move_job_to_top", { jobId });
+}
+
+export async function getJobLogs(jobId: string): Promise<string[]> {
+  return invoke<string[]>("get_job_logs", { jobId });
+}
+
+export async function checkDuplicateUrl(url: string): Promise<LibraryItemRow | null> {
+  return invoke<LibraryItemRow | null>("check_duplicate_url", { url });
+}
+
 export async function listLibraryItems(params?: {
   kind?: string;
   search?: string;
   sort?: LibrarySortOption;
+  favoritesOnly?: boolean;
+  tag?: string;
+  collectionId?: string;
 }): Promise<LibraryItemRow[]> {
   return invoke<LibraryItemRow[]>("list_library_items", {
     kind: params?.kind && params.kind !== "all" ? params.kind : undefined,
     search: params?.search?.trim() ? params.search.trim() : undefined,
     sort: params?.sort,
+    favoritesOnly: params?.favoritesOnly || undefined,
+    tag: params?.tag?.trim() || undefined,
+    collectionId: params?.collectionId && params.collectionId !== "all" ? params.collectionId : undefined,
   });
+}
+
+export async function toggleLibraryFavorite(id: string): Promise<boolean> {
+  return invoke<boolean>("toggle_library_favorite", { id });
+}
+
+export async function setLibraryItemTags(id: string, tags: string[]): Promise<void> {
+  return invoke<void>("set_library_item_tags", { id, tags });
+}
+
+export async function setLibraryItemCollection(
+  id: string,
+  collectionId: string | null,
+): Promise<void> {
+  return invoke<void>("set_library_item_collection", { id, collectionId });
+}
+
+export async function setLibraryItemNotes(
+  id: string,
+  notes: string | null,
+): Promise<void> {
+  return invoke<void>("set_library_item_notes", { id, notes });
+}
+
+export async function bulkTagLibraryItems(ids: string[], tag: string): Promise<number> {
+  return invoke<number>("bulk_tag_library_items", { ids, tag });
+}
+
+export async function bulkDeleteLibraryItems(
+  ids: string[],
+  deleteFiles: boolean,
+): Promise<number> {
+  return invoke<number>("bulk_delete_library_items", { ids, deleteFiles });
+}
+
+export async function listCollections(): Promise<CollectionRow[]> {
+  return invoke<CollectionRow[]>("list_collections");
+}
+
+export async function createCollection(
+  name: string,
+  color?: string,
+): Promise<CollectionRow> {
+  return invoke<CollectionRow>("create_collection", { name, color });
+}
+
+export async function deleteCollection(id: string): Promise<boolean> {
+  return invoke<boolean>("delete_collection", { id });
+}
+
+export async function getStorageBreakdown(): Promise<StorageBreakdown> {
+  return invoke<StorageBreakdown>("get_storage_breakdown");
+}
+
+export async function captureVideoFrame(
+  id: string,
+  timestampSecs: number,
+): Promise<string> {
+  return invoke<string>("capture_video_frame", { id, timestampSecs });
+}
+
+export async function exportLibraryManifest(
+  format: "json" | "csv",
+  outputPath?: string,
+): Promise<string> {
+  return invoke<string>("export_library_manifest", { format, outputPath });
 }
 
 export async function deleteLibraryItem(id: string, deleteFile: boolean): Promise<boolean> {
