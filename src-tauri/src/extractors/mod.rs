@@ -3,16 +3,26 @@ pub mod gallery;
 pub mod html;
 pub mod ytdlp;
 
-use crate::db::AppSettings;
+use crate::db::{AppSettings, Database};
 use crate::engine::{
     is_streaming_manifest, validate_http_url, EngineTier, InspectResult, RequestAuth,
 };
 use crate::error::{DlyError, DlyResult};
-use crate::updater::{custom_path_for_tool, resolve_binary, BinaryUsageTracker, ManagedTool};
+use crate::updater::{
+    custom_path_for_tool, ensure_tool_installed, resolve_binary, BinaryInstallLocks,
+    BinaryProgressEmitter, BinarySource, BinaryUsageTracker, ManagedTool, ResolvedBinary,
+};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use ytdlp::JsRuntimeSpec;
+
+pub struct AutoInstallHandle {
+    pub app_data_dir: PathBuf,
+    pub db: Arc<Database>,
+    pub install_locks: Arc<BinaryInstallLocks>,
+    pub binary_emitter: Option<BinaryProgressEmitter>,
+}
 
 pub struct RouterContext {
     pub http: reqwest::Client,
@@ -20,6 +30,36 @@ pub struct RouterContext {
     pub settings: AppSettings,
     pub binary_usage: Arc<BinaryUsageTracker>,
     pub max_gallery_items: usize,
+    pub auto_install: Option<AutoInstallHandle>,
+}
+
+async fn resolve_or_auto_install(
+    ctx: &RouterContext,
+    tool: ManagedTool,
+    warnings: &mut Vec<String>,
+) -> ResolvedBinary {
+    let resolved = resolve_binary(tool, custom_path_for_tool(&ctx.settings, tool), &ctx.bin_dir);
+    if resolved.source != BinarySource::Missing {
+        return resolved;
+    }
+    if let Some(ai) = &ctx.auto_install {
+        match ensure_tool_installed(
+            tool,
+            &ai.app_data_dir,
+            &ctx.settings,
+            &ai.db,
+            &ctx.binary_usage,
+            &ai.install_locks,
+            &ctx.http,
+            ai.binary_emitter.as_ref(),
+        )
+        .await
+        {
+            Ok(installed) => return installed,
+            Err(err) => warnings.push(format!("auto-install {} failed: {err}", tool.id())),
+        }
+    }
+    resolved
 }
 
 pub fn is_gallery_first_host(url: &url::Url) -> bool {
@@ -89,22 +129,22 @@ pub async fn inspect_url(
         }
     }
 
-    let ytdlp_bin = resolve_binary(
+    let mut ytdlp_bin = resolve_binary(
         ManagedTool::YtDlp,
         custom_path_for_tool(&ctx.settings, ManagedTool::YtDlp),
         &ctx.bin_dir,
     );
-    let gdl_bin = resolve_binary(
+    let mut gdl_bin = resolve_binary(
         ManagedTool::GalleryDl,
         custom_path_for_tool(&ctx.settings, ManagedTool::GalleryDl),
         &ctx.bin_dir,
     );
-    let ffmpeg_bin = resolve_binary(
+    let mut ffmpeg_bin = resolve_binary(
         ManagedTool::Ffmpeg,
         custom_path_for_tool(&ctx.settings, ManagedTool::Ffmpeg),
         &ctx.bin_dir,
     );
-    let js_runtime = resolve_js_runtime(ctx);
+    let mut js_runtime = resolve_js_runtime(ctx);
 
     let order: &[EngineTier] = if is_manifest {
         &[EngineTier::YtDlp]
@@ -117,6 +157,20 @@ pub async fn inspect_url(
     for tier in order {
         match tier {
             EngineTier::YtDlp => {
+                if ytdlp_bin.source == BinarySource::Missing {
+                    ytdlp_bin = resolve_or_auto_install(ctx, ManagedTool::YtDlp, &mut warnings).await;
+                }
+                if ytdlp_bin.path.is_some() && ffmpeg_bin.source == BinarySource::Missing {
+                    ffmpeg_bin =
+                        resolve_or_auto_install(ctx, ManagedTool::Ffmpeg, &mut warnings).await;
+                }
+                if ytdlp_bin.path.is_some() && js_runtime.is_none() {
+                    let deno = resolve_or_auto_install(ctx, ManagedTool::Deno, &mut warnings).await;
+                    js_runtime = deno.path.map(|path| JsRuntimeSpec {
+                        kind: deno.satisfies_via.unwrap_or_else(|| String::from("deno")),
+                        path,
+                    });
+                }
                 if let Some(ytdlp_path) = &ytdlp_bin.path {
                     let _g_yt = ctx.binary_usage.acquire(ManagedTool::YtDlp);
                     let _g_ff = ffmpeg_bin
@@ -149,6 +203,10 @@ pub async fn inspect_url(
                 }
             }
             EngineTier::GalleryDl => {
+                if gdl_bin.source == BinarySource::Missing {
+                    gdl_bin =
+                        resolve_or_auto_install(ctx, ManagedTool::GalleryDl, &mut warnings).await;
+                }
                 if let Some(gdl_path) = &gdl_bin.path {
                     let _g_gdl = ctx.binary_usage.acquire(ManagedTool::GalleryDl);
                     match gallery::inspect_gallery_dl(
