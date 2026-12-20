@@ -6,10 +6,12 @@ use dly_lib::paths::{
     unique_output_path, FolderOrganization, MediaKind,
 };
 use dly_lib::updater::{
-    atomic_swap_with_rollback, download_and_verify_to_file, extract_from_zip,
-    extract_github_digest, parse_sha256_manifest, resolve_binary, BinarySource, BinaryUsageTracker,
-    ManagedTool,
+    atomic_swap_with_rollback, decode_manifest_bytes, download_and_verify_to_file,
+    download_and_verify_to_file_with_progress, extract_from_zip, extract_github_digest,
+    parse_sha256_manifest, resolve_binary, target_asset_specs_for_platform, BinaryInstallLocks,
+    BinaryProgressEmitter, BinaryProgressEvent, BinarySource, BinaryUsageTracker, ManagedTool,
 };
+use std::sync::{Arc, Mutex};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::Write;
@@ -426,4 +428,159 @@ fn parses_powershell_and_bsd_sha256_manifests() {
         parse_sha256_manifest(bsd_manifest, "yt-dlp_linux").as_deref(),
         Some("babeaad74de6d6457ea026b3934fff8de57e0d65a353d93895957af07c427046")
     );
+}
+
+#[test]
+fn decodes_utf16le_utf16be_and_utf8_bom_manifests() {
+    let valid_hex = "cba84b26e0df5ae7f74fc66b86a95b866872a86292ebd84fa1e959927edd93bf";
+    let text = format!(
+        "Algorithm : SHA256\r\nHash : {}\r\nPath : C:\\deno\\deno-x86_64-pc-windows-msvc.zip\r\n",
+        valid_hex.to_uppercase()
+    );
+
+    // UTF-16LE with BOM (Windows PowerShell `Get-FileHash` format)
+    let mut utf16le = vec![0xFF, 0xFE];
+    for u in text.encode_utf16() {
+        utf16le.extend_from_slice(&u.to_le_bytes());
+    }
+    let decoded_le = decode_manifest_bytes(&utf16le);
+    assert_eq!(
+        parse_sha256_manifest(&decoded_le, "deno-x86_64-pc-windows-msvc.zip").as_deref(),
+        Some(valid_hex)
+    );
+
+    // UTF-16BE with BOM
+    let mut utf16be = vec![0xFE, 0xFF];
+    for u in text.encode_utf16() {
+        utf16be.extend_from_slice(&u.to_be_bytes());
+    }
+    let decoded_be = decode_manifest_bytes(&utf16be);
+    assert_eq!(
+        parse_sha256_manifest(&decoded_be, "deno-x86_64-pc-windows-msvc.zip").as_deref(),
+        Some(valid_hex)
+    );
+
+    // UTF-8 with BOM
+    let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+    utf8_bom.extend_from_slice(format!("{valid_hex}  deno-x86_64-pc-windows-msvc.zip\n").as_bytes());
+    let decoded_utf8 = decode_manifest_bytes(&utf8_bom);
+    assert_eq!(
+        parse_sha256_manifest(&decoded_utf8, "deno-x86_64-pc-windows-msvc.zip").as_deref(),
+        Some(valid_hex)
+    );
+}
+
+#[test]
+fn target_asset_specs_cover_all_desktop_platforms_and_fallbacks() {
+    for (os, arch) in [
+        ("windows", "x86_64"),
+        ("windows", "aarch64"),
+        ("windows", "x86"),
+        ("linux", "x86_64"),
+        ("linux", "aarch64"),
+        ("macos", "x86_64"),
+        ("macos", "aarch64"),
+    ] {
+        let yt = target_asset_specs_for_platform(ManagedTool::YtDlp, os, arch).unwrap();
+        assert!(!yt.is_empty(), "yt-dlp missing for {os}/{arch}");
+        let gdl = target_asset_specs_for_platform(ManagedTool::GalleryDl, os, arch).unwrap();
+        assert!(gdl.len() >= 2, "gallery-dl should have Codeberg + GitHub mirror for {os}/{arch}");
+        let ff = target_asset_specs_for_platform(ManagedTool::Ffmpeg, os, arch).unwrap();
+        assert!(!ff.is_empty(), "ffmpeg missing for {os}/{arch}");
+        if os == "windows" {
+            assert!(
+                ff.iter().any(|s| s.asset_name.contains("-gpl-shared.zip")),
+                "windows ffmpeg should include shared fallback for {arch}"
+            );
+        }
+        if !(os == "windows" && arch == "x86") {
+            let deno = target_asset_specs_for_platform(ManagedTool::Deno, os, arch).unwrap();
+            assert!(!deno.is_empty(), "deno missing for {os}/{arch}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn binary_install_locks_serialize_same_tool() {
+    let locks = Arc::new(BinaryInstallLocks::new());
+    let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+    let l1 = locks.lock_for(ManagedTool::YtDlp);
+    let l2 = locks.lock_for(ManagedTool::YtDlp);
+    assert!(Arc::ptr_eq(&l1, &l2));
+
+    let l_other = locks.lock_for(ManagedTool::Ffmpeg);
+    assert!(!Arc::ptr_eq(&l1, &l_other));
+
+    let locks_a = Arc::clone(&locks);
+    let order_a = Arc::clone(&order);
+    let t1 = tokio::spawn(async move {
+        let m = locks_a.lock_for(ManagedTool::YtDlp);
+        let _g = m.lock().await;
+        order_a.lock().unwrap().push("start-1");
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        order_a.lock().unwrap().push("end-1");
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    let locks_b = Arc::clone(&locks);
+    let order_b = Arc::clone(&order);
+    let t2 = tokio::spawn(async move {
+        let m = locks_b.lock_for(ManagedTool::YtDlp);
+        let _g = m.lock().await;
+        order_b.lock().unwrap().push("start-2");
+        order_b.lock().unwrap().push("end-2");
+    });
+
+    t1.await.unwrap();
+    t2.await.unwrap();
+    assert_eq!(*order.lock().unwrap(), vec!["start-1", "end-1", "start-2", "end-2"]);
+}
+
+#[tokio::test]
+async fn streaming_download_emits_binary_progress_events() {
+    let payload: Vec<u8> = vec![42u8; 4096];
+    let expected_hex = hex::encode(Sha256::digest(&payload));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = socket.read(&mut buf).await.unwrap();
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        socket.write_all(header.as_bytes()).await.unwrap();
+        socket.write_all(&payload).await.unwrap();
+    });
+
+    let events: Arc<Mutex<Vec<BinaryProgressEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let ev_clone = Arc::clone(&events);
+    let emitter: BinaryProgressEmitter = Arc::new(move |evt| {
+        ev_clone.lock().unwrap().push(evt);
+    });
+
+    let dir = tempdir().unwrap();
+    let dest = dir.path().join("bin.exe");
+    let client = reqwest::Client::new();
+    let actual = download_and_verify_to_file_with_progress(
+        &client,
+        &format!("http://{addr}/bin.exe"),
+        "deno",
+        "bin.exe",
+        &expected_hex,
+        &dest,
+        Some(&emitter),
+    )
+    .await
+    .unwrap();
+    assert_eq!(actual, expected_hex);
+    server.await.unwrap();
+
+    let captured = events.lock().unwrap();
+    assert!(captured.iter().any(|e| e.stage == "downloading" && e.bytes_total == Some(4096)));
+    assert!(captured.iter().any(|e| e.stage == "verifying" && e.bytes_downloaded == 4096));
 }

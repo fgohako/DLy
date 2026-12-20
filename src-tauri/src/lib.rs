@@ -14,7 +14,7 @@ pub mod updater;
 use db::{AppSettings, BinaryStateRow, Database, JobRow, LibraryItemRow};
 use engine::{validate_http_url, InspectResult, RequestAuth};
 use error::DlyError;
-use extractors::RouterContext;
+use extractors::{AutoInstallHandle, RouterContext};
 use manifests::{BrowserTargetStatus, InstallReport};
 use native::{
     ipc_endpoint_path, native_message_to_enqueue, start_ipc_server, IpcHandler, NativeAction,
@@ -27,12 +27,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager};
 use tokio::sync::watch;
-use updater::{BinaryStatus, BinaryUsageTracker, ManagedTool};
+use updater::{
+    BinaryInstallLocks, BinaryProgressEmitter, BinaryProgressEvent, BinaryStatus,
+    BinaryUsageTracker, BootstrapReport, ManagedTool,
+};
 
 pub struct AppState {
     pub db: Arc<Database>,
     pub app_data_dir: PathBuf,
     pub binary_usage: Arc<BinaryUsageTracker>,
+    pub install_locks: Arc<BinaryInstallLocks>,
+    pub binary_emitter: Option<BinaryProgressEmitter>,
     pub http: reqwest::Client,
     pub queue: Arc<QueueManager>,
     pub pending_inspect_urls: Arc<Mutex<Vec<String>>>,
@@ -41,6 +46,14 @@ pub struct AppState {
 impl AppState {
     pub fn bootstrap_with_emitter(
         emitter: ProgressEmitter,
+        initial_inspect_urls: Vec<String>,
+    ) -> Result<(Self, AppSettings), String> {
+        Self::bootstrap_with_emitters(emitter, None, initial_inspect_urls)
+    }
+
+    pub fn bootstrap_with_emitters(
+        emitter: ProgressEmitter,
+        binary_emitter: Option<BinaryProgressEmitter>,
         initial_inspect_urls: Vec<String>,
     ) -> Result<(Self, AppSettings), String> {
         let app_data_dir = resolve_app_data_dir().map_err(|e| e.to_string())?;
@@ -52,11 +65,14 @@ impl AppState {
         let settings = db.load_settings(&default_dl).map_err(|e| e.to_string())?;
         let http = updater::build_http_client().map_err(|e| e.to_string())?;
         let binary_usage = Arc::new(BinaryUsageTracker::new());
-        let queue = QueueManager::new(
+        let install_locks = Arc::new(BinaryInstallLocks::new());
+        let queue = QueueManager::new_with_bootstrapper(
             Arc::clone(&db),
             app_data_dir.clone(),
             http.clone(),
             Arc::clone(&binary_usage),
+            Arc::clone(&install_locks),
+            binary_emitter.clone(),
             settings.max_concurrent,
             emitter,
         );
@@ -67,6 +83,8 @@ impl AppState {
                 db,
                 app_data_dir,
                 binary_usage,
+                install_locks,
+                binary_emitter,
                 http,
                 queue,
                 pending_inspect_urls: Arc::new(Mutex::new(initial_inspect_urls)),
@@ -137,14 +155,16 @@ async fn install_or_update_binary(
     let parsed_tool = ManagedTool::parse(&tool).map_err(fmt_err)?;
     let default_dl = AppState::default_download_dir_str()?;
     let settings = state.db.load_settings(&default_dl).map_err(fmt_err)?;
-    updater::install_or_update_tool(
+    updater::install_or_update_tool_with_progress(
         parsed_tool,
         &state.app_data_dir,
         &settings,
         &state.db,
         &state.binary_usage,
+        &state.install_locks,
         &state.http,
         force_deno.unwrap_or(false),
+        state.binary_emitter.as_ref(),
     )
     .await
     .map_err(fmt_err)
@@ -156,39 +176,37 @@ async fn install_missing_binaries(
 ) -> Result<Vec<BinaryStatus>, String> {
     let default_dl = AppState::default_download_dir_str()?;
     let settings = state.db.load_settings(&default_dl).map_err(fmt_err)?;
-    let initial = updater::collect_binary_statuses(&state.app_data_dir, &settings, &state.db)
-        .await
-        .map_err(fmt_err)?;
+    let report = updater::install_missing_tools_parallel(
+        &state.app_data_dir,
+        &settings,
+        &state.db,
+        &state.binary_usage,
+        &state.install_locks,
+        &state.http,
+        state.binary_emitter.as_ref(),
+    )
+    .await
+    .map_err(fmt_err)?;
+    Ok(report.statuses)
+}
 
-    let mut failures: Vec<String> = Vec::new();
-    for status in initial {
-        if status.source == updater::BinarySource::Missing {
-            if let Err(err) = updater::install_or_update_tool(
-                status.tool,
-                &state.app_data_dir,
-                &settings,
-                &state.db,
-                &state.binary_usage,
-                &state.http,
-                false,
-            )
-            .await
-            {
-                failures.push(format!("{}: {}", status.id, err));
-            }
-        }
-    }
-
-    if !failures.is_empty() {
-        return Err(fmt_err(DlyError::BinaryMissing {
-            tool: String::from("dependencies"),
-            reason: failures.join(" | "),
-        }));
-    }
-
-    updater::collect_binary_statuses(&state.app_data_dir, &settings, &state.db)
-        .await
-        .map_err(fmt_err)
+#[tauri::command]
+async fn bootstrap_missing_binaries(
+    state: tauri::State<'_, AppState>,
+) -> Result<BootstrapReport, String> {
+    let default_dl = AppState::default_download_dir_str()?;
+    let settings = state.db.load_settings(&default_dl).map_err(fmt_err)?;
+    updater::install_missing_tools_parallel(
+        &state.app_data_dir,
+        &settings,
+        &state.db,
+        &state.binary_usage,
+        &state.install_locks,
+        &state.http,
+        state.binary_emitter.as_ref(),
+    )
+    .await
+    .map_err(fmt_err)
 }
 
 #[tauri::command]
@@ -222,6 +240,12 @@ async fn inspect_url(
         settings,
         binary_usage: state.binary_usage.clone(),
         max_gallery_items: 200,
+        auto_install: Some(AutoInstallHandle {
+            app_data_dir: state.app_data_dir.clone(),
+            db: Arc::clone(&state.db),
+            install_locks: Arc::clone(&state.install_locks),
+            binary_emitter: state.binary_emitter.clone(),
+        }),
     };
 
     extractors::inspect_url(&ctx, &url, &headers.unwrap_or_default(), &auth)
@@ -404,9 +428,42 @@ pub fn run_with_initial_urls(initial_inspect_urls: Vec<String>) {
             let emitter: ProgressEmitter = Arc::new(move |event: JobEvent| {
                 let _ = handle.emit("download://progress", &event);
             });
-            let (app_state, settings) =
-                AppState::bootstrap_with_emitter(emitter, initial_inspect_urls)
-                    .map_err(std::io::Error::other)?;
+            let bin_handle = app.handle().clone();
+            let binary_emitter: BinaryProgressEmitter =
+                Arc::new(move |event: BinaryProgressEvent| {
+                    let _ = bin_handle.emit("dly://binary-progress", &event);
+                });
+            let (app_state, settings) = AppState::bootstrap_with_emitters(
+                emitter,
+                Some(Arc::clone(&binary_emitter)),
+                initial_inspect_urls,
+            )
+            .map_err(std::io::Error::other)?;
+
+            // Auto-bootstrap missing binaries in parallel background tasks on launch.
+            let boot_dir = app_state.app_data_dir.clone();
+            let boot_settings = settings.clone();
+            let boot_db = Arc::clone(&app_state.db);
+            let boot_usage = Arc::clone(&app_state.binary_usage);
+            let boot_locks = Arc::clone(&app_state.install_locks);
+            let boot_http = app_state.http.clone();
+            let boot_emitter = Some(Arc::clone(&binary_emitter));
+            let boot_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                if let Ok(report) = updater::install_missing_tools_parallel(
+                    &boot_dir,
+                    &boot_settings,
+                    &boot_db,
+                    &boot_usage,
+                    &boot_locks,
+                    &boot_http,
+                    boot_emitter.as_ref(),
+                )
+                .await
+                {
+                    let _ = boot_handle.emit("dly://binary-statuses", &report);
+                }
+            });
 
             let ipc_endpoint = ipc_endpoint_path(&app_state.app_data_dir);
             let ipc_db = Arc::clone(&app_state.db);
@@ -501,6 +558,7 @@ pub fn run_with_initial_urls(initial_inspect_urls: Vec<String>) {
             check_binary_updates,
             install_or_update_binary,
             install_missing_binaries,
+            bootstrap_missing_binaries,
             inspect_url,
             enqueue_download,
             enqueue_batch,

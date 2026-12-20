@@ -5,7 +5,7 @@ use crate::error::{DlyError, DlyResult};
 use crate::extractors::direct::{download_direct, DirectDownloadRequest};
 use crate::extractors::gallery::download_gallery_dl;
 use crate::extractors::ytdlp::{download_ytdlp, JsRuntimeSpec};
-use crate::extractors::{inspect_url, RouterContext};
+use crate::extractors::{inspect_url, AutoInstallHandle, RouterContext};
 use crate::media::{convert_media_file, generate_thumbnail, probe_media_info, ConversionTarget};
 use crate::paths::{
     default_dly_download_root, managed_bin_dir, resolve_output_dir, sanitize_extension,
@@ -13,7 +13,8 @@ use crate::paths::{
 };
 use crate::process::kill_process_tree;
 use crate::updater::{
-    custom_path_for_tool, resolve_binary, resolve_ffprobe, BinaryUsageTracker, ManagedTool,
+    custom_path_for_tool, ensure_tool_installed, resolve_binary, resolve_ffprobe,
+    BinaryInstallLocks, BinaryProgressEmitter, BinarySource, BinaryUsageTracker, ManagedTool,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -98,6 +99,8 @@ pub struct QueueManager {
     app_data_dir: PathBuf,
     http: reqwest::Client,
     binary_usage: Arc<BinaryUsageTracker>,
+    install_locks: Arc<BinaryInstallLocks>,
+    binary_emitter: Option<BinaryProgressEmitter>,
     semaphore: RwLock<Arc<Semaphore>>,
     active: StdMutex<HashMap<String, ActiveJobControl>>,
     ephemeral_auth: StdMutex<HashMap<String, AuthMaterial>>,
@@ -113,11 +116,36 @@ impl QueueManager {
         max_concurrent: usize,
         emitter: ProgressEmitter,
     ) -> Arc<Self> {
+        Self::new_with_bootstrapper(
+            db,
+            app_data_dir,
+            http,
+            binary_usage,
+            Arc::new(BinaryInstallLocks::new()),
+            None,
+            max_concurrent,
+            emitter,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_bootstrapper(
+        db: Arc<Database>,
+        app_data_dir: PathBuf,
+        http: reqwest::Client,
+        binary_usage: Arc<BinaryUsageTracker>,
+        install_locks: Arc<BinaryInstallLocks>,
+        binary_emitter: Option<BinaryProgressEmitter>,
+        max_concurrent: usize,
+        emitter: ProgressEmitter,
+    ) -> Arc<Self> {
         Arc::new(Self {
             db,
             app_data_dir,
             http,
             binary_usage,
+            install_locks,
+            binary_emitter,
             semaphore: RwLock::new(Arc::new(Semaphore::new(max_concurrent.clamp(1, 10)))),
             active: StdMutex::new(HashMap::new()),
             ephemeral_auth: StdMutex::new(HashMap::new()),
@@ -525,6 +553,12 @@ impl QueueManager {
                 settings: settings.clone(),
                 binary_usage: self.binary_usage.clone(),
                 max_gallery_items: 200,
+                auto_install: Some(AutoInstallHandle {
+                    app_data_dir: self.app_data_dir.clone(),
+                    db: Arc::clone(&self.db),
+                    install_locks: Arc::clone(&self.install_locks),
+                    binary_emitter: self.binary_emitter.clone(),
+                }),
             };
             let inspected = inspect_url(&ctx, &job.url, &headers, &req_auth).await?;
             tier = Some(inspected.tier);
@@ -654,20 +688,66 @@ impl QueueManager {
                 vec![outcome.output_path]
             }
             EngineTier::YtDlp => {
-                let ytdlp_bin = resolve_binary(
+                let mut ytdlp_bin = resolve_binary(
                     ManagedTool::YtDlp,
                     custom_path_for_tool(&settings, ManagedTool::YtDlp),
                     &bin_dir,
                 );
+                if ytdlp_bin.source == BinarySource::Missing {
+                    ytdlp_bin = ensure_tool_installed(
+                        ManagedTool::YtDlp,
+                        &self.app_data_dir,
+                        &settings,
+                        &self.db,
+                        &self.binary_usage,
+                        &self.install_locks,
+                        &self.http,
+                        self.binary_emitter.as_ref(),
+                    )
+                    .await?;
+                }
                 let ytdlp_path = ytdlp_bin.path.ok_or_else(|| DlyError::BinaryMissing {
                     tool: String::from("yt-dlp"),
-                    reason: String::from("Install yt-dlp in Settings to download video URLs"),
+                    reason: String::from("Could not install yt-dlp automatically"),
                 })?;
-                let deno_bin = resolve_binary(
+                let mut ffmpeg_yt = ffmpeg_bin.clone();
+                if ffmpeg_yt.source == BinarySource::Missing {
+                    if let Ok(installed) = ensure_tool_installed(
+                        ManagedTool::Ffmpeg,
+                        &self.app_data_dir,
+                        &settings,
+                        &self.db,
+                        &self.binary_usage,
+                        &self.install_locks,
+                        &self.http,
+                        self.binary_emitter.as_ref(),
+                    )
+                    .await
+                    {
+                        ffmpeg_yt = installed;
+                    }
+                }
+                let mut deno_bin = resolve_binary(
                     ManagedTool::Deno,
                     custom_path_for_tool(&settings, ManagedTool::Deno),
                     &bin_dir,
                 );
+                if deno_bin.source == BinarySource::Missing {
+                    if let Ok(installed) = ensure_tool_installed(
+                        ManagedTool::Deno,
+                        &self.app_data_dir,
+                        &settings,
+                        &self.db,
+                        &self.binary_usage,
+                        &self.install_locks,
+                        &self.http,
+                        self.binary_emitter.as_ref(),
+                    )
+                    .await
+                    {
+                        deno_bin = installed;
+                    }
+                }
                 let js_runtime = deno_bin.path.map(|path| JsRuntimeSpec {
                     kind: deno_bin
                         .satisfies_via
@@ -676,7 +756,7 @@ impl QueueManager {
                 });
 
                 let _g_yt = self.binary_usage.acquire(ManagedTool::YtDlp);
-                let _g_ff = ffmpeg_bin
+                let _g_ff = ffmpeg_yt
                     .path
                     .as_ref()
                     .map(|_| self.binary_usage.acquire(ManagedTool::Ffmpeg));
@@ -684,7 +764,7 @@ impl QueueManager {
                 let pid_cb_slot = Arc::clone(&pid_slot);
                 let path = download_ytdlp(
                     &ytdlp_path,
-                    ffmpeg_bin.path.as_deref(),
+                    ffmpeg_yt.path.as_deref(),
                     js_runtime.as_ref(),
                     &job.url,
                     &output_dir,
@@ -703,14 +783,27 @@ impl QueueManager {
                 vec![path]
             }
             EngineTier::GalleryDl => {
-                let gdl_bin = resolve_binary(
+                let mut gdl_bin = resolve_binary(
                     ManagedTool::GalleryDl,
                     custom_path_for_tool(&settings, ManagedTool::GalleryDl),
                     &bin_dir,
                 );
+                if gdl_bin.source == BinarySource::Missing {
+                    gdl_bin = ensure_tool_installed(
+                        ManagedTool::GalleryDl,
+                        &self.app_data_dir,
+                        &settings,
+                        &self.db,
+                        &self.binary_usage,
+                        &self.install_locks,
+                        &self.http,
+                        self.binary_emitter.as_ref(),
+                    )
+                    .await?;
+                }
                 let gdl_path = gdl_bin.path.ok_or_else(|| DlyError::BinaryMissing {
                     tool: String::from("gallery-dl"),
-                    reason: String::from("Install gallery-dl in Settings to download galleries"),
+                    reason: String::from("Could not install gallery-dl automatically"),
                 })?;
 
                 let _g_gdl = self.binary_usage.acquire(ManagedTool::GalleryDl);
@@ -769,7 +862,26 @@ impl QueueManager {
         let mut library_items = Vec::with_capacity(downloaded_paths.len());
         let thumbs_root = thumbnails_dir(&self.app_data_dir);
 
+        let mut ffmpeg_bin = ffmpeg_bin;
         if target_conv != ConversionTarget::Native {
+            if ffmpeg_bin.source == BinarySource::Missing
+                && !matches!(target_conv, ConversionTarget::Png | ConversionTarget::Jpg)
+            {
+                if let Ok(installed) = ensure_tool_installed(
+                    ManagedTool::Ffmpeg,
+                    &self.app_data_dir,
+                    &settings,
+                    &self.db,
+                    &self.binary_usage,
+                    &self.install_locks,
+                    &self.http,
+                    self.binary_emitter.as_ref(),
+                )
+                .await
+                {
+                    ffmpeg_bin = installed;
+                }
+            }
             self.db
                 .update_job_progress(job_id, "converting", 95.0, None, None, 0, None)?;
             if let Some(updated) = self.db.get_job(job_id)? {

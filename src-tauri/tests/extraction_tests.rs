@@ -410,6 +410,7 @@ async fn html_scraper_detects_captcha_interstitial_and_router_waterfall() {
         settings: AppSettings::with_default_dir("/tmp/dly-test"),
         binary_usage: Arc::new(BinaryUsageTracker::new()),
         max_gallery_items: 50,
+        auto_install: None,
     };
     let hdrs = HashMap::new();
     let auth = RequestAuth::default();
