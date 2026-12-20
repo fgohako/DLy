@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "DLy Media Downloader",
   "short_name": "DLy",
-  "version": "1.10.0",
+  "version": "1.20.0",
   "description": "Send videos, images, GIFs, galleries, and streams from your browser to DLy, even when the desktop app is closed.",
   "permissions": [
     "activeTab",

@@ -11,7 +11,9 @@ pub mod process;
 pub mod queue;
 pub mod updater;
 
-use db::{AppSettings, BinaryStateRow, CollectionRow, Database, JobRow, LibraryItemRow, StorageBreakdown};
+use db::{
+    AppSettings, BinaryStateRow, CollectionRow, Database, JobRow, LibraryItemRow, StorageBreakdown,
+};
 use engine::{validate_http_url, InspectResult, RequestAuth};
 use error::DlyError;
 use extractors::{AutoInstallHandle, RouterContext};
@@ -21,7 +23,9 @@ use native::{
     NativeMessage, NativeResponse,
 };
 use paths::{default_dly_download_root, managed_bin_dir, resolve_app_data_dir};
-use queue::{DownloadQueue, EnqueueRequest, JobEvent, JobLogEvent, LogEmitter, ProgressEmitter, QueueManager};
+use queue::{
+    DownloadQueue, EnqueueRequest, JobEvent, JobLogEvent, LogEmitter, ProgressEmitter, QueueManager,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -499,10 +503,7 @@ async fn capture_video_frame(
     );
     let src = Path::new(&item.file_path);
     let parent = src.parent().unwrap_or_else(|| Path::new("."));
-    let stem = src
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("frame");
+    let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("frame");
     let frame_stem = format!("{stem}_frame_{}s", timestamp_secs.max(0.0).round() as u64);
     let out = paths::unique_output_path(parent, &frame_stem, Some("png"));
     let saved = media::capture_video_frame(src, timestamp_secs, &out, ffmpeg.path.as_deref())

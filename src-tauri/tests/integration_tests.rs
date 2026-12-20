@@ -12,11 +12,11 @@ use dly_lib::updater::{
     parse_sha256_manifest, resolve_binary, target_asset_specs_for_platform, BinaryInstallLocks,
     BinaryProgressEmitter, BinaryProgressEvent, BinarySource, BinaryUsageTracker, ManagedTool,
 };
-use std::sync::{Arc, Mutex};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -476,7 +476,8 @@ fn decodes_utf16le_utf16be_and_utf8_bom_manifests() {
 
     // UTF-8 with BOM
     let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
-    utf8_bom.extend_from_slice(format!("{valid_hex}  deno-x86_64-pc-windows-msvc.zip\n").as_bytes());
+    utf8_bom
+        .extend_from_slice(format!("{valid_hex}  deno-x86_64-pc-windows-msvc.zip\n").as_bytes());
     let decoded_utf8 = decode_manifest_bytes(&utf8_bom);
     assert_eq!(
         parse_sha256_manifest(&decoded_utf8, "deno-x86_64-pc-windows-msvc.zip").as_deref(),
@@ -498,7 +499,10 @@ fn target_asset_specs_cover_all_desktop_platforms_and_fallbacks() {
         let yt = target_asset_specs_for_platform(ManagedTool::YtDlp, os, arch).unwrap();
         assert!(!yt.is_empty(), "yt-dlp missing for {os}/{arch}");
         let gdl = target_asset_specs_for_platform(ManagedTool::GalleryDl, os, arch).unwrap();
-        assert!(gdl.len() >= 2, "gallery-dl should have Codeberg + GitHub mirror for {os}/{arch}");
+        assert!(
+            gdl.len() >= 2,
+            "gallery-dl should have Codeberg + GitHub mirror for {os}/{arch}"
+        );
         let ff = target_asset_specs_for_platform(ManagedTool::Ffmpeg, os, arch).unwrap();
         assert!(!ff.is_empty(), "ffmpeg missing for {os}/{arch}");
         if os == "windows" {
@@ -548,7 +552,10 @@ async fn binary_install_locks_serialize_same_tool() {
 
     t1.await.unwrap();
     t2.await.unwrap();
-    assert_eq!(*order.lock().unwrap(), vec!["start-1", "end-1", "start-2", "end-2"]);
+    assert_eq!(
+        *order.lock().unwrap(),
+        vec!["start-1", "end-1", "start-2", "end-2"]
+    );
 }
 
 #[tokio::test]
@@ -595,8 +602,12 @@ async fn streaming_download_emits_binary_progress_events() {
     server.await.unwrap();
 
     let captured = events.lock().unwrap();
-    assert!(captured.iter().any(|e| e.stage == "downloading" && e.bytes_total == Some(4096)));
-    assert!(captured.iter().any(|e| e.stage == "verifying" && e.bytes_downloaded == 4096));
+    assert!(captured
+        .iter()
+        .any(|e| e.stage == "downloading" && e.bytes_total == Some(4096)));
+    assert!(captured
+        .iter()
+        .any(|e| e.stage == "verifying" && e.bytes_downloaded == 4096));
 }
 
 #[test]
@@ -619,7 +630,13 @@ fn filename_templates_date_folder_and_domain_rules() {
     assert!(yt_tmpl.ends_with(".%(ext)s"));
 
     let base = PathBuf::from("/tmp/DLyRoot");
-    let dated = resolve_output_dir(&base, FolderOrganization::ByDate, MediaKind::Video, None, None);
+    let dated = resolve_output_dir(
+        &base,
+        FolderOrganization::ByDate,
+        MediaKind::Video,
+        None,
+        None,
+    );
     let folder = dated.file_name().unwrap().to_str().unwrap();
     assert_eq!(folder.len(), 7);
     assert_eq!(folder.chars().nth(4), Some('-'));
@@ -699,7 +716,8 @@ fn sqlite_v2_favorites_tags_collections_duplicates_breakdown_and_priority() {
     assert!(db.toggle_library_favorite("a1").unwrap());
     db.set_library_item_tags("a1", &["Tutorial".to_string(), "Rust".to_string()])
         .unwrap();
-    db.set_library_item_collection("a1", Some(&coll.id)).unwrap();
+    db.set_library_item_collection("a1", Some(&coll.id))
+        .unwrap();
 
     let favs = db
         .query_library_items_filtered(None, None, None, true, Some("rust"), Some(&coll.id))

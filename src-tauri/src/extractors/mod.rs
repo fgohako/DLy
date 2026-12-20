@@ -38,7 +38,11 @@ async fn resolve_or_auto_install(
     tool: ManagedTool,
     warnings: &mut Vec<String>,
 ) -> ResolvedBinary {
-    let resolved = resolve_binary(tool, custom_path_for_tool(&ctx.settings, tool), &ctx.bin_dir);
+    let resolved = resolve_binary(
+        tool,
+        custom_path_for_tool(&ctx.settings, tool),
+        &ctx.bin_dir,
+    );
     if resolved.source != BinarySource::Missing {
         return resolved;
     }
@@ -168,7 +172,8 @@ pub async fn inspect_url_with_mode(
         match tier {
             EngineTier::YtDlp => {
                 if ytdlp_bin.source == BinarySource::Missing {
-                    ytdlp_bin = resolve_or_auto_install(ctx, ManagedTool::YtDlp, &mut warnings).await;
+                    ytdlp_bin =
+                        resolve_or_auto_install(ctx, ManagedTool::YtDlp, &mut warnings).await;
                 }
                 if ytdlp_bin.path.is_some() && ffmpeg_bin.source == BinarySource::Missing {
                     ffmpeg_bin =

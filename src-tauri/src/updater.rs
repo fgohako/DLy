@@ -366,8 +366,10 @@ pub fn decode_manifest_bytes(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0xFF, 0xFE]) {
         let rest = &bytes[2..];
         let u16s: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
             .collect();
         return String::from_utf16_lossy(&u16s)
             .trim_start_matches('\u{FEFF}')
@@ -376,8 +378,10 @@ pub fn decode_manifest_bytes(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0xFE, 0xFF]) {
         let rest = &bytes[2..];
         let u16s: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_be_bytes(c))
             .collect();
         return String::from_utf16_lossy(&u16s)
             .trim_start_matches('\u{FEFF}')
@@ -884,7 +888,9 @@ pub fn target_asset_specs_for_platform(
             },
             TargetAssetSpec {
                 api_url: "https://api.github.com/repos/mikf/gallery-dl/releases/latest",
-                direct_base_url: Some("https://github.com/mikf/gallery-dl/releases/latest/download"),
+                direct_base_url: Some(
+                    "https://github.com/mikf/gallery-dl/releases/latest/download",
+                ),
                 is_array_response: false,
                 asset_name: "gallery-dl.bin",
                 checksum_asset: "SHA256SUMS",
@@ -901,14 +907,18 @@ pub fn target_asset_specs_for_platform(
             },
             TargetAssetSpec {
                 api_url: "https://api.github.com/repos/mikf/gallery-dl/releases/latest",
-                direct_base_url: Some("https://github.com/mikf/gallery-dl/releases/latest/download"),
+                direct_base_url: Some(
+                    "https://github.com/mikf/gallery-dl/releases/latest/download",
+                ),
                 is_array_response: false,
                 asset_name: "gallery-dl_macos",
                 checksum_asset: "SHA256SUMS",
             },
             TargetAssetSpec {
                 api_url: "https://api.github.com/repos/mikf/gallery-dl/releases/latest",
-                direct_base_url: Some("https://github.com/mikf/gallery-dl/releases/latest/download"),
+                direct_base_url: Some(
+                    "https://github.com/mikf/gallery-dl/releases/latest/download",
+                ),
                 is_array_response: false,
                 asset_name: "gallery-dl.bin",
                 checksum_asset: "SHA256SUMS",
@@ -925,7 +935,9 @@ pub fn target_asset_specs_for_platform(
             },
             TargetAssetSpec {
                 api_url: "https://api.github.com/repos/mikf/gallery-dl/releases/latest",
-                direct_base_url: Some("https://github.com/mikf/gallery-dl/releases/latest/download"),
+                direct_base_url: Some(
+                    "https://github.com/mikf/gallery-dl/releases/latest/download",
+                ),
                 is_array_response: false,
                 asset_name: "gallery-dl.exe",
                 checksum_asset: "SHA256SUMS",
@@ -941,7 +953,9 @@ pub fn target_asset_specs_for_platform(
             },
             TargetAssetSpec {
                 api_url: "https://api.github.com/repos/mikf/gallery-dl/releases/latest",
-                direct_base_url: Some("https://github.com/mikf/gallery-dl/releases/latest/download"),
+                direct_base_url: Some(
+                    "https://github.com/mikf/gallery-dl/releases/latest/download",
+                ),
                 is_array_response: false,
                 asset_name: "gallery-dl_x86.exe",
                 checksum_asset: "SHA256SUMS",
@@ -965,40 +979,46 @@ pub fn target_asset_specs_for_platform(
             asset_name: "ffmpeg-master-latest-linuxarm64-gpl.tar.xz",
             checksum_asset: "checksums.sha256",
         }]),
-        (ManagedTool::Ffmpeg, "macos", "aarch64") => Ok(vec![TargetAssetSpec {
-            api_url: "https://api.github.com/repos/yt-dlp/FFmpeg-Builds/releases/latest",
-            direct_base_url: Some(
-                "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download",
-            ),
-            is_array_response: false,
-            asset_name: "ffmpeg-master-latest-macosarm64-gpl.tar.xz",
-            checksum_asset: "checksums.sha256",
-        }, TargetAssetSpec {
-            api_url: "https://api.github.com/repos/eugeneware/ffmpeg-static/releases/latest",
-            direct_base_url: Some(
-                "https://github.com/eugeneware/ffmpeg-static/releases/latest/download",
-            ),
-            is_array_response: false,
-            asset_name: "ffmpeg-darwin-arm64",
-            checksum_asset: "SHA256SUMS",
-        }]),
-        (ManagedTool::Ffmpeg, "macos", "x86_64") => Ok(vec![TargetAssetSpec {
-            api_url: "https://api.github.com/repos/yt-dlp/FFmpeg-Builds/releases/latest",
-            direct_base_url: Some(
-                "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download",
-            ),
-            is_array_response: false,
-            asset_name: "ffmpeg-master-latest-macos64-gpl.tar.xz",
-            checksum_asset: "checksums.sha256",
-        }, TargetAssetSpec {
-            api_url: "https://api.github.com/repos/eugeneware/ffmpeg-static/releases/latest",
-            direct_base_url: Some(
-                "https://github.com/eugeneware/ffmpeg-static/releases/latest/download",
-            ),
-            is_array_response: false,
-            asset_name: "ffmpeg-darwin-x64",
-            checksum_asset: "SHA256SUMS",
-        }]),
+        (ManagedTool::Ffmpeg, "macos", "aarch64") => Ok(vec![
+            TargetAssetSpec {
+                api_url: "https://api.github.com/repos/yt-dlp/FFmpeg-Builds/releases/latest",
+                direct_base_url: Some(
+                    "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download",
+                ),
+                is_array_response: false,
+                asset_name: "ffmpeg-master-latest-macosarm64-gpl.tar.xz",
+                checksum_asset: "checksums.sha256",
+            },
+            TargetAssetSpec {
+                api_url: "https://api.github.com/repos/eugeneware/ffmpeg-static/releases/latest",
+                direct_base_url: Some(
+                    "https://github.com/eugeneware/ffmpeg-static/releases/latest/download",
+                ),
+                is_array_response: false,
+                asset_name: "ffmpeg-darwin-arm64",
+                checksum_asset: "SHA256SUMS",
+            },
+        ]),
+        (ManagedTool::Ffmpeg, "macos", "x86_64") => Ok(vec![
+            TargetAssetSpec {
+                api_url: "https://api.github.com/repos/yt-dlp/FFmpeg-Builds/releases/latest",
+                direct_base_url: Some(
+                    "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download",
+                ),
+                is_array_response: false,
+                asset_name: "ffmpeg-master-latest-macos64-gpl.tar.xz",
+                checksum_asset: "checksums.sha256",
+            },
+            TargetAssetSpec {
+                api_url: "https://api.github.com/repos/eugeneware/ffmpeg-static/releases/latest",
+                direct_base_url: Some(
+                    "https://github.com/eugeneware/ffmpeg-static/releases/latest/download",
+                ),
+                is_array_response: false,
+                asset_name: "ffmpeg-darwin-x64",
+                checksum_asset: "SHA256SUMS",
+            },
+        ]),
         (ManagedTool::Ffmpeg, "windows", "x86_64") => Ok(vec![
             TargetAssetSpec {
                 api_url: "https://api.github.com/repos/yt-dlp/FFmpeg-Builds/releases/latest",
