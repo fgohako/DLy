@@ -4,8 +4,10 @@ import chromeManifestRaw from "../extension/manifest.chromium.json?raw";
 import firefoxManifestRaw from "../extension/manifest.firefox.json?raw";
 import popupHtmlRaw from "../extension/src/popup.html?raw";
 import {
+  EXTENSION_PRESETS,
   buildDeepLinkUrl,
   buildNativePayload,
+  buildPresetPayload,
   classifyStreamUrl,
   dedupeMediaItems,
   formatCookieHeader,
@@ -122,6 +124,55 @@ describe("DLy MV3 extension shared helpers & manifests", () => {
     }
 
     expect(firefox.browser_specific_settings.gecko.id).toBe("dly@dly.app");
+    expect(popupHtmlRaw).not.toMatch(/<script(?![^>]*\bsrc=)[^>]*>/i);
+  });
+
+  it("defines quick presets, builds preset payloads, and wires #presetSelect in popup.html", () => {
+    expect(EXTENSION_PRESETS.map((p) => p.id)).toEqual([
+      "best_video",
+      "mp4_1080p",
+      "audio_mp3",
+      "inspect",
+    ]);
+
+    const item = {
+      url: "https://example.com/watch?v=42",
+      title: "Demo Stream",
+      mediaKind: "video",
+    };
+
+    expect(buildPresetPayload("mp4_1080p", item)).toEqual({
+      action: "download",
+      url: "https://example.com/watch?v=42",
+      title: "Demo Stream",
+      mediaKind: "video",
+      convertTo: "mp4H264",
+      formatId: "bv*[height<=1080]+ba/b[height<=1080]/best",
+    });
+
+    expect(buildPresetPayload("audio_mp3", item)).toEqual({
+      action: "download",
+      url: "https://example.com/watch?v=42",
+      title: "Demo Stream",
+      mediaKind: "video",
+      convertTo: "mp3",
+    });
+
+    expect(buildPresetPayload("inspect", item)).toEqual({
+      action: "inspect",
+      url: "https://example.com/watch?v=42",
+      title: "Demo Stream",
+      mediaKind: "video",
+    });
+
+    expect(buildPresetPayload("unknown_preset", item)).toEqual({
+      action: "download",
+      url: "https://example.com/watch?v=42",
+      title: "Demo Stream",
+      mediaKind: "video",
+    });
+
+    expect(popupHtmlRaw).toContain('id="presetSelect"');
     expect(popupHtmlRaw).not.toMatch(/<script(?![^>]*\bsrc=)[^>]*>/i);
   });
 });

@@ -163,7 +163,12 @@ export function CommandPalette({
     ];
 
     for (const act of staticActions) {
-      if (!qLower || act.label.toLowerCase().includes(qLower) || act.group.toLowerCase().includes(qLower)) {
+      if (
+        !qLower ||
+        act.label.toLowerCase().includes(qLower) ||
+        act.group.toLowerCase().includes(qLower) ||
+        (act.hint?.toLowerCase().includes(qLower) ?? false)
+      ) {
         list.push(act);
       }
     }
