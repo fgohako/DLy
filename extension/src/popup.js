@@ -1,4 +1,5 @@
 import {
+  EXTENSION_PRESETS,
   buildDeepLinkUrl,
   isHttpUrl,
   originPatternForUrl,
@@ -18,6 +19,7 @@ const tabHostEl = document.getElementById("tabHost");
 const quickSaveBtn = document.getElementById("quickSaveBtn");
 const inspectBtn = document.getElementById("inspectBtn");
 const saveGifBtn = document.getElementById("saveGifBtn");
+const presetSelectEl = document.getElementById("presetSelect");
 const cookieToggleEl = document.getElementById("cookieToggle");
 
 const streamsTabBtn = document.getElementById("streamsTabBtn");
@@ -265,9 +267,20 @@ themeToggleEl.addEventListener("click", () => {
 streamsTabBtn.addEventListener("click", () => setActiveSubTab("streams"));
 scanTabBtn.addEventListener("click", () => setActiveSubTab("scan"));
 
-quickSaveBtn.addEventListener("click", () => handleTabAction("download", "native"));
+quickSaveBtn.addEventListener("click", () => {
+  const chosenId = presetSelectEl?.value || "best_video";
+  const preset = EXTENSION_PRESETS.find((p) => p.id === chosenId) ?? EXTENSION_PRESETS[0];
+  handleTabAction(preset.action, preset.convertTo);
+});
 inspectBtn.addEventListener("click", () => handleTabAction("inspect", "native"));
 saveGifBtn.addEventListener("click", () => handleTabAction("download", "gif"));
+
+presetSelectEl?.addEventListener("change", () => {
+  const val = presetSelectEl.value;
+  api?.storage?.local?.set({ defaultPreset: val });
+  const preset = EXTENSION_PRESETS.find((p) => p.id === val);
+  if (preset) setFeedback(`Preset: ${preset.label}`);
+});
 
 cookieToggleEl.addEventListener("change", () => {
   const checked = cookieToggleEl.checked;
@@ -396,8 +409,11 @@ async function bootstrap() {
   renderStreams();
   renderScannedItems();
 
-  api?.storage?.local?.get(["includeCookies"], (stored) => {
+  api?.storage?.local?.get(["includeCookies", "defaultPreset"], (stored) => {
     cookieToggleEl.checked = Boolean(stored?.includeCookies);
+    if (presetSelectEl && stored?.defaultPreset) {
+      presetSelectEl.value = String(stored.defaultPreset);
+    }
   });
 
   activeTab = await queryActiveTab();

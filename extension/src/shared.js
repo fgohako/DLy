@@ -1,6 +1,28 @@
 export const NATIVE_HOST_NAME = "app.dly.downloader";
 export const MAX_STREAMS_PER_TAB = 40;
 
+export const EXTENSION_PRESETS = [
+  { id: "best_video", label: "Best Video", action: "download", convertTo: "native" },
+  { id: "mp4_1080p", label: "MP4 1080p", action: "download", convertTo: "mp4H264", formatId: "bv*[height<=1080]+ba/b[height<=1080]/best" },
+  { id: "audio_mp3", label: "Audio MP3", action: "download", convertTo: "mp3" },
+  { id: "inspect", label: "Inspect in DLy", action: "inspect", convertTo: "native" },
+];
+
+export function buildPresetPayload(presetId, item, context = {}) {
+  const preset =
+    EXTENSION_PRESETS.find((p) => p.id === presetId) ?? EXTENSION_PRESETS[0];
+  return buildNativePayload({
+    action: preset.action,
+    url: item.url,
+    title: item.title,
+    mediaKind: item.mediaKind,
+    convertTo: preset.convertTo,
+    formatId: preset.formatId,
+    referer: context.referer,
+    cookieHeader: context.cookieHeader,
+  });
+}
+
 const VIDEO_EXTS = new Set(["mp4", "webm", "mov", "m4v", "mkv"]);
 const AUDIO_EXTS = new Set(["mp3", "m4a", "opus", "ogg", "flac", "wav"]);
 const IMAGE_EXTS = new Set(["webp", "avif", "png", "jpg", "jpeg"]);
@@ -157,6 +179,9 @@ export function buildNativePayload(input) {
   }
   if (input.convertTo && input.convertTo !== "native") {
     payload.convertTo = input.convertTo;
+  }
+  if (input.formatId && String(input.formatId).trim()) {
+    payload.formatId = String(input.formatId).trim();
   }
   if (input.referer && isHttpUrl(input.referer)) {
     payload.headers = { Referer: input.referer.trim() };
